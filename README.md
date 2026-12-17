@@ -328,7 +328,7 @@ one channel's script double the discovery rate and spend the whole budget.
 
 | Status | Meaning |
 | --- | --- |
-| `200` | `{"ok": true, "channels", "playlistsRead", "failures", "budgetRefused", "unitsSpent", "found", "foundMembersOnly", "foundOtherChannels"}`. The pass covers every channel, but `found` and `foundMembersOnly` list only this channel's new ids; other channels' finds are only counted. |
+| `200` | `{"ok": true, "channels", "playlistsRead", "failures", "budgetRefused", "timedOut", "unitsSpent", "found", "foundMembersOnly", "foundOtherChannels"}`. The pass covers every channel, but `found` and `foundMembersOnly` list only this channel's new ids; other channels' finds are only counted. |
 | `429` | A manual pass ran less than a minute ago, or this channel has used its six for the quota day; `Retry-After` says when the next is allowed. |
 | `503` / `504` | As for `check`. |
 

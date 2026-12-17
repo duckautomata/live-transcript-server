@@ -548,6 +548,7 @@ type LiveDetectDiscoverResponse struct {
 	PlaylistsRead      int      `json:"playlistsRead"`
 	Failures           int      `json:"failures"`
 	BudgetRefused      bool     `json:"budgetRefused"`
+	TimedOut           bool     `json:"timedOut"`
 	UnitsSpent         int      `json:"unitsSpent"`
 	Found              []string `json:"found"`
 	FoundMembersOnly   []string `json:"foundMembersOnly"`
@@ -571,6 +572,7 @@ func (app *App) postAdminLiveDetectDiscoverHandler(w http.ResponseWriter, r *htt
 		PlaylistsRead:    summary.PlaylistsRead,
 		Failures:         summary.Failures,
 		BudgetRefused:    summary.BudgetRefused,
+		TimedOut:         summary.TimedOut,
 		UnitsSpent:       summary.UnitsSpent,
 		Found:            append([]string{}, summary.Found[cs.Key]...),
 		FoundMembersOnly: append([]string{}, summary.FoundMembersOnly[cs.Key]...),
@@ -592,6 +594,6 @@ func (app *App) postAdminLiveDetectDiscoverHandler(w http.ResponseWriter, r *htt
 	slog.Info("admin ran youtube discovery", "key", cs.Key, "func", fn,
 		"found", resp.Found, "foundMembersOnly", resp.FoundMembersOnly, "foundOtherChannels", resp.FoundOtherChannels,
 		"playlistsRead", resp.PlaylistsRead, "failures", resp.Failures, "budgetRefused", resp.BudgetRefused,
-		"units", resp.UnitsSpent)
+		"timedOut", resp.TimedOut, "units", resp.UnitsSpent)
 	writeJSON(w, resp)
 }

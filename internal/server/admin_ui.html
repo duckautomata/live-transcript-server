@@ -2304,7 +2304,7 @@
   // new" from a pass whose reads all failed is not news, it is the outage.
   function renderDiscoverResult(s) {
     const found = (s.found || []).concat(s.foundMembersOnly || []);
-    const clean = !s.failures && !s.budgetRefused;
+    const clean = !s.failures && !s.budgetRefused && !s.timedOut;
     let title;
     if (found.length) {
       title = `Discovery found ${plural(found.length, 'new video')} on this channel`;
@@ -2322,6 +2322,7 @@
     if (s.foundOtherChannels) meta.push(`${plural(s.foundOtherChannels, 'new video')} on other channels`);
     if (s.failures) meta.push(`${plural(s.failures, 'read')} failed - see the legs above`);
     if (s.budgetRefused) meta.push('stopped early: the unit budget is spent');
+    if (s.timedOut) meta.push('stopped early: the pass ran out of time');
     ldManualResult.innerHTML = `
       <div class="row">
         <div class="row-main">

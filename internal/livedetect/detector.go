@@ -155,6 +155,11 @@ type Detector struct {
 	// manual requests alone.
 	discoveryStartDelay time.Duration
 
+	// discoveryPassTimeout bounds one discovery pass. Always
+	// ytDiscoveryPassTimeout in production; a field only so a test can run a
+	// pass out of time without waiting twenty seconds.
+	discoveryPassTimeout time.Duration
+
 	// twitchAbsent counts consecutive polls in which a previously-live login
 	// was missing from the Helix response. Helix is edge-cached and can omit a
 	// genuinely live channel from a successful response, so a single absence
@@ -195,25 +200,26 @@ func New(cfg config.LiveDetectConfig, channels []config.ChannelConfig, sink Sink
 	}
 
 	d := &Detector{
-		cfg:                 cfg,
-		sink:                sink,
-		alerts:              alerts,
-		twitchTargets:       map[string]string{},
-		twitchUserIDs:       map[string]string{},
-		ytTargets:           map[string]string{},
-		ytMembersAbsent:     map[string]membersAbsence{},
-		ytRequests:          make(chan discoveryRequest),
-		manualStop:          make(chan struct{}),
-		watch:               newWatchlist(),
-		gov:                 newQuotaGovernor(cfg.YouTube.DailyUnitBudget, 0),
-		seen:                newSeenCache(twitchReplayMaxAge + time.Minute),
-		webSubSeen:          newSeenCache(webSubDedupeTTL),
-		auditGrace:          searchAuditGrace,
-		discoveryStartDelay: ytDiscoveryStartDelay,
-		twitchAbsent:        map[string]int{},
-		twitchLiveID:        map[string]string{},
-		twitchLiveSince:     map[string]time.Time{},
-		health:              map[string]*legHealth{},
+		cfg:                  cfg,
+		sink:                 sink,
+		alerts:               alerts,
+		twitchTargets:        map[string]string{},
+		twitchUserIDs:        map[string]string{},
+		ytTargets:            map[string]string{},
+		ytMembersAbsent:      map[string]membersAbsence{},
+		ytRequests:           make(chan discoveryRequest),
+		manualStop:           make(chan struct{}),
+		watch:                newWatchlist(),
+		gov:                  newQuotaGovernor(cfg.YouTube.DailyUnitBudget, 0),
+		seen:                 newSeenCache(twitchReplayMaxAge + time.Minute),
+		webSubSeen:           newSeenCache(webSubDedupeTTL),
+		auditGrace:           searchAuditGrace,
+		discoveryStartDelay:  ytDiscoveryStartDelay,
+		discoveryPassTimeout: ytDiscoveryPassTimeout,
+		twitchAbsent:         map[string]int{},
+		twitchLiveID:         map[string]string{},
+		twitchLiveSince:      map[string]time.Time{},
+		health:               map[string]*legHealth{},
 	}
 	d.ctx, d.cancel = context.WithCancel(context.Background())
 

@@ -211,6 +211,9 @@ type DiscoverySummary struct {
 	// BudgetRefused says the unit budget stopped the pass before it read
 	// every playlist it meant to.
 	BudgetRefused bool `json:"budgetRefused"`
+	// TimedOut says the pass ran out of time before it read every playlist
+	// it meant to. The ones left were not asked for, so they are not failures.
+	TimedOut bool `json:"timedOut"`
 	// UnitsSpent is the quota the pass booked.
 	UnitsSpent int `json:"unitsSpent"`
 	// Found and FoundMembersOnly are the ids the pass seeded, by channel key
@@ -417,7 +420,7 @@ func (d *Detector) RunDiscoveryNow(ctx context.Context, channelKey string) (Disc
 	}
 	slog.Info("manual youtube discovery pass complete", "func", "Detector.RunDiscoveryNow",
 		"key", channelKey, "channels", summary.Channels, "playlists_read", summary.PlaylistsRead,
-		"failures", summary.Failures, "budget_refused", summary.BudgetRefused,
+		"failures", summary.Failures, "budget_refused", summary.BudgetRefused, "timed_out", summary.TimedOut,
 		"units", summary.UnitsSpent, "found", summary.Found, "found_members_only", summary.FoundMembersOnly)
 	return summary, nil
 }

@@ -27,6 +27,9 @@ const (
 	// runs. Operator requests are served from the moment the loop starts,
 	// this wait included.
 	ytDiscoveryStartDelay = 2 * time.Second
+	// ytDiscoveryPassTimeout bounds one whole discovery pass, every channel's
+	// reads together. pollCtx caps it at this anyway.
+	ytDiscoveryPassTimeout = 20 * time.Second
 	// ytDiscoveryCallsPerChannel is the most one discovery pass spends on a
 	// channel: its uploads playlist and its members-only playlist.
 	ytDiscoveryCallsPerChannel = 2
@@ -414,18 +417,27 @@ func (d *Detector) youtubeDiscoverOnce() DiscoverySummary {
 	slices.Sort(channels)
 	summary := DiscoverySummary{Channels: len(channels)}
 
-	ctx, cancel := d.pollCtx(20 * time.Second)
+	ctx, cancel := d.pollCtx(d.discoveryPassTimeout)
 	defer cancel()
 
-	anyOK := false
-	// The members-only half reaches one verdict per pass, under its own
-	// mechanism; see MechanismYouTubeMembersDiscover for why.
+	// Each half reaches one verdict per pass, under its own mechanism; see
+	// MechanismYouTubeMembersDiscover for why there are two. Recording a
+	// failure per channel made failuresBeforeAlert count channels rather than
+	// consecutive passes: with five or more channels one failed pass alerted,
+	// and a pass where all but one channel failed alerted and then recovered
+	// inside itself.
+	uploadsOK, uploadsFailures := 0, 0
+	var uploadsErr error
 	membersOK, membersFailures := 0, 0
 	var membersErr error
-	for _, channelID := range channels {
+	for i, channelID := range channels {
 		playlist := UploadsPlaylistID(channelID)
 		if playlist == "" {
 			continue
+		}
+		if d.discoveryOutOfTime(ctx, len(channels)-i) {
+			summary.TimedOut = true
+			break
 		}
 		if !d.gov.ReserveUnits(now, 1) {
 			metrics.LiveDetectPolls.WithLabelValues(MechanismYouTubeDiscover, "skipped").Inc()
@@ -435,25 +447,34 @@ func (d *Detector) youtubeDiscoverOnce() DiscoverySummary {
 		metrics.LiveDetectQuotaUnits.Inc()
 		summary.UnitsSpent++
 
+		key := d.ytTargets[channelID]
 		ids, err := d.youtube.PlaylistItems(ctx, playlist, 50)
 		if err != nil {
 			if errors.Is(err, errYouTubeQuota) {
 				d.gov.BlockUnits(now)
 			}
-			d.recordFailure(MechanismYouTubeDiscover, err)
+			if uploadsFailures == 0 {
+				uploadsErr = fmt.Errorf("uploads playlist for %s: %w", key, err)
+			}
+			uploadsFailures++
 			summary.Failures++
 			continue
 		}
-		anyOK = true
+		uploadsOK++
 		summary.PlaylistsRead++
 
-		key := d.ytTargets[channelID]
 		if fresh := d.seedDiscovered(ids, key, false, now); len(fresh) > 0 {
 			slog.Info("youtube discovery found new videos", "func", "Detector.youtubeDiscoverOnce",
 				"key", key, "count", len(fresh), freshIDsAttr(fresh), "watchlist", d.watch.Size())
 			summary.noteFound(key, fresh, false)
 		}
 
+		// The uploads read can succeed with the deadline already spent, and
+		// the members-only read would then fail on the spot.
+		if d.discoveryOutOfTime(ctx, len(channels)-i) {
+			summary.TimedOut = true
+			break
+		}
 		outcome, err := d.discoverMembersOnly(ctx, channelID, key, ids, now, &summary)
 		if outcome == membersRefused {
 			summary.BudgetRefused = true
@@ -470,7 +491,16 @@ func (d *Detector) youtubeDiscoverOnce() DiscoverySummary {
 		membersOK++
 	}
 
-	if anyOK {
+	// A failure outranks the channels that were read, as it does for the
+	// members-only half: a channel whose uploads cannot be read is blind to a
+	// surprise go-live however healthy the others are.
+	switch {
+	case uploadsFailures == 1:
+		d.recordFailure(MechanismYouTubeDiscover, uploadsErr)
+	case uploadsFailures > 1:
+		d.recordFailure(MechanismYouTubeDiscover,
+			fmt.Errorf("%d uploads playlists could not be read; the first: %w", uploadsFailures, uploadsErr))
+	case uploadsOK > 0:
 		d.recordSuccess(MechanismYouTubeDiscover)
 	}
 	switch {
@@ -504,6 +534,26 @@ func (d *Detector) youtubeDiscoverOnce() DiscoverySummary {
 			"dropped", len(drops), "retired", retired)
 	}
 	return summary
+}
+
+// discoveryOutOfTime reports whether a discovery pass has used up its
+// deadline, which ends the pass. Every read left would otherwise fail on the
+// spot without reaching YouTube, yet still book a unit and count as a failure:
+// in a network outage the first read or two spent the deadline, and the rest
+// turned one bad pass into a failure per channel. left is how many channels
+// the pass has not finished; they wait for the next pass.
+func (d *Detector) discoveryOutOfTime(ctx context.Context, left int) bool {
+	if ctx.Err() == nil {
+		return false
+	}
+	// Shutdown ends the pass the same way, and is not worth a line.
+	if !d.shuttingDown() {
+		metrics.LiveDetectPolls.WithLabelValues(MechanismYouTubeDiscover, "skipped").Inc()
+		slog.Warn("youtube discovery pass ran out of time; the channels left wait for the next pass",
+			"func", "Detector.youtubeDiscoverOnce", "channelsLeft", left,
+			"timeout", d.discoveryPassTimeout.String())
+	}
+	return true
 }
 
 // membersAbsence is a channel whose members-only playlist could not be read.
