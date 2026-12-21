@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
 
 	"live-transcript-server/internal/model"
@@ -46,10 +45,12 @@ func (s *Store) DeleteTranscript(ctx context.Context, channelID string, streamID
 	return err
 }
 
-// InsertNextLine appends a line to the transcript, enforcing that its ID is
-// exactly one past the last stored line (or 0 for an empty transcript). The
-// check and insert share one transaction so concurrent appends cannot race.
-// Returns an error wrapping ErrOutOfSync when the ID does not match.
+// InsertNextLine appends a line to the transcript, enforcing that its stream
+// exists and that its ID is exactly one past the last stored line (or 0 for an
+// empty transcript). The checks and the insert share one transaction so
+// concurrent appends - or a stream delete - cannot race them.
+// Returns an error wrapping ErrNotFound when the stream does not exist, and
+// one wrapping ErrOutOfSync when the ID does not match.
 func (s *Store) InsertNextLine(ctx context.Context, channelID string, streamID string, line model.Line) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -57,11 +58,24 @@ func (s *Store) InsertNextLine(ctx context.Context, channelID string, streamID s
 	}
 	defer tx.Rollback()
 
+	// The transcripts table has no foreign key to streams, so without this a
+	// line for a stream whose activation never landed would be stored against
+	// no stream, broadcast into whatever stream viewers are showing, and later
+	// deleted by the orphaned-transcript cleanup. Both reads are index lookups
+	// and share one statement to keep the hot path to a single round trip.
 	// An empty transcript reads as last ID -1, so the first expected ID is 0.
+	var streamExists bool
 	last := -1
-	err = tx.QueryRowContext(ctx, "SELECT line_id FROM transcripts WHERE channel_id = ? AND stream_id = ? ORDER BY line_id DESC LIMIT 1", channelID, streamID).Scan(&last)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	err = tx.QueryRowContext(ctx, `
+	SELECT
+		EXISTS(SELECT 1 FROM streams WHERE channel_id = ? AND stream_id = ?),
+		COALESCE((SELECT line_id FROM transcripts WHERE channel_id = ? AND stream_id = ? ORDER BY line_id DESC LIMIT 1), -1)
+	`, channelID, streamID, channelID, streamID).Scan(&streamExists, &last)
+	if err != nil {
 		return err
+	}
+	if !streamExists {
+		return fmt.Errorf("stream %s/%s: %w", channelID, streamID, ErrNotFound)
 	}
 	if line.ID != last+1 {
 		return fmt.Errorf("expected line id %d, got %d: %w", last+1, line.ID, ErrOutOfSync)
@@ -201,18 +215,6 @@ func (s *Store) GetFileIDsInRange(ctx context.Context, channelID string, streamI
 	return scanFileIDs(rows)
 }
 
-// GetAllMediaFileIDs returns the file IDs of every line of a stream that has
-// media stored, ordered by line ID. Same selection as GetFileIDsInRange
-// without the bounds - a full-VOD render covers the whole transcript.
-func (s *Store) GetAllMediaFileIDs(ctx context.Context, channelID string, streamID string) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT file_id FROM transcripts WHERE channel_id = ? AND stream_id = ? AND media_available = 1 ORDER BY line_id ASC", channelID, streamID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	return scanFileIDs(rows)
-}
-
 // scanFileIDs collects a single-column file_id result set, dropping lines whose
 // file ID is NULL or empty: those carry no media even if the row claims it.
 func scanFileIDs(rows *sql.Rows) ([]string, error) {
@@ -230,22 +232,6 @@ func scanFileIDs(rows *sql.Rows) ([]string, error) {
 		return nil, err
 	}
 	return fileIDs, nil
-}
-
-// CountTranscriptMedia returns how many lines a stream's transcript holds and
-// how many of those have media stored. The gap between the two is what a
-// full-VOD render cannot include. withMedia counts exactly the lines
-// GetAllMediaFileIDs returns.
-func (s *Store) CountTranscriptMedia(ctx context.Context, channelID string, streamID string) (total int, withMedia int, err error) {
-	err = s.db.QueryRowContext(ctx, `
-	SELECT COUNT(*),
-	       COALESCE(SUM(CASE WHEN media_available = 1 AND file_id IS NOT NULL AND file_id != '' THEN 1 ELSE 0 END), 0)
-	FROM transcripts WHERE channel_id = ? AND stream_id = ?
-	`, channelID, streamID).Scan(&total, &withMedia)
-	if err != nil {
-		return 0, 0, err
-	}
-	return total, withMedia, nil
 }
 
 // CleanupOrphanedTranscripts deletes transcript lines that do not have a corresponding stream in the streams table.

@@ -103,40 +103,62 @@ type segment struct {
 // fakeProcessor is a media.Processor for tests: every operation just writes a
 // small placeholder output file, and any hook that is set overrides that.
 // Tests inject it via app.Media (replacing the old package-level Ffmpeg* var
-// swapping, which couldn't survive the package split).
+// swapping, which couldn't survive the package split). The hooks take no
+// context; a test that needs to watch cancellation sets ctxHook, which runs
+// first with the call's context and can fail the call.
 type fakeProcessor struct {
 	convert func(in, out string) error
 	remux   func(in, out string) error
 	trim    func(in, out string, start, end float64) error
 	frame   func(in, out string, height int) error
+	ctxHook func(ctx context.Context) error
 }
 
 func writePlaceholder(out string) error {
 	return os.WriteFile(out, []byte("converted"), 0644)
 }
 
-func (f fakeProcessor) Convert(in, out string) error {
+func (f fakeProcessor) checkCtx(ctx context.Context) error {
+	if f.ctxHook != nil {
+		return f.ctxHook(ctx)
+	}
+	return nil
+}
+
+func (f fakeProcessor) Convert(ctx context.Context, in, out string) error {
+	if err := f.checkCtx(ctx); err != nil {
+		return err
+	}
 	if f.convert != nil {
 		return f.convert(in, out)
 	}
 	return writePlaceholder(out)
 }
 
-func (f fakeProcessor) Remux(in, out string) error {
+func (f fakeProcessor) Remux(ctx context.Context, in, out string) error {
+	if err := f.checkCtx(ctx); err != nil {
+		return err
+	}
 	if f.remux != nil {
 		return f.remux(in, out)
 	}
 	return writePlaceholder(out)
 }
 
-func (f fakeProcessor) Trim(in, out string, start, end float64) error {
+func (f fakeProcessor) Trim(ctx context.Context, in, out string, start, end float64) error {
+	if err := f.checkCtx(ctx); err != nil {
+		return err
+	}
 	if f.trim != nil {
 		return f.trim(in, out, start, end)
 	}
 	return writePlaceholder(out)
 }
 
-func (f fakeProcessor) ExtractFrame(in, out string, height int) error {
+func (f fakeProcessor) ExtractFrame(ctx context.Context, in, out string, height int) error {
+	if err := f.checkCtx(ctx); err != nil {
+		return err
+	}
 	if f.frame != nil {
 		return f.frame(in, out, height)
 	}

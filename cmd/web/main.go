@@ -13,6 +13,7 @@ import (
 
 	"live-transcript-server/internal/config"
 	"live-transcript-server/internal/logging"
+	"live-transcript-server/internal/metrics"
 	"live-transcript-server/internal/server"
 	"live-transcript-server/internal/store"
 
@@ -45,6 +46,8 @@ func main() {
 	if bt := os.Getenv("BUILD_TIME"); bt != "" {
 		BuildTime = bt
 	}
+	// Version is final from here on.
+	metrics.SetBuildInfo(Version)
 
 	// --- Logging Setup ---
 	// lumberjack creates the log directory and file lazily, then rotates the
@@ -95,11 +98,19 @@ func main() {
 	// --- Global Endpoints ---
 	mux.HandleFunc("GET /healthcheck", healthcheckHandler)
 	mux.HandleFunc("GET /version", versionHandler)
-	mux.Handle("GET /metrics", promhttp.Handler())
+
+	// /metrics sits on an outer mux, outside the request metrics: counted, a
+	// scrape would always find itself in flight, and on a quiet server it
+	// would be most of the request rate. Everything else goes through the
+	// metrics middleware first, so the mux's own 404s and 405s and the
+	// preflights CORS answers are counted too.
+	root := http.NewServeMux()
+	root.Handle("GET /metrics", promhttp.Handler())
+	root.Handle("/", server.MetricsMiddleware(server.CorsMiddleware(mux)))
 
 	httpServer := &http.Server{
 		Addr:              ":8080",
-		Handler:           server.CorsMiddleware(mux),
+		Handler:           root,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 		// net/http logs "http: panic serving", "Accept error ...; retrying in"

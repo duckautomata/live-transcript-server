@@ -89,6 +89,41 @@ func (c *WebSubClient) TopicSecret(topic string) string {
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
+// WebSubCallbackTokenParam is the query parameter of the WebSub callback URL
+// that carries its token (WebSubClient.CallbackToken). ServeMux routes on the
+// path alone, so the token changes nothing about which handler answers.
+const WebSubCallbackTokenParam = "token"
+
+// webSubCallbackTokenLen is the token's length in hex digits: 128 bits.
+const webSubCallbackTokenLen = 32
+
+// CallbackToken derives the token this server puts in its WebSub callback
+// URL, or "" without a secret.
+//
+// It is what ties a verification handshake to a subscription this server
+// asked for. The hub keys a subscription on its exact (topic, callback) pair,
+// and a verified subscribe for a pair overrides that subscription's secret and
+// lease (W3C WebSub 5.1). Topics are public channel feeds and the callback
+// path is fixed, so without something unguessable in the callback anyone could
+// subscribe our callback with a secret of their own, have us confirm it, and
+// leave every real push failing its signature check until our next renewal -
+// and then do it again. A forger without the token can neither get a
+// handshake confirmed nor name our subscription's pair to override it.
+//
+// Derived from the secret rather than stored, so a restart recomputes it and
+// the subscription keeps verifying; the label keeps it apart from every
+// per-topic secret (TopicSecret), whose inputs are feed URLs. Changing the
+// secret therefore moves the callback: the next renewal - at startup - makes a
+// new subscription, and the old one lapses with its lease.
+func (c *WebSubClient) CallbackToken() string {
+	if c == nil || c.secret == "" {
+		return ""
+	}
+	mac := hmac.New(sha256.New, []byte(c.secret))
+	mac.Write([]byte("lt-websub-callback"))
+	return hex.EncodeToString(mac.Sum(nil))[:webSubCallbackTokenLen]
+}
+
 // Subscribe asks the hub to start (or renew) delivery for a channel's feed.
 //
 // The hub answers 202 and then verifies asynchronously by GETting the callback

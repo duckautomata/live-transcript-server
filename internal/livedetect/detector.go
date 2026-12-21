@@ -177,6 +177,11 @@ type Detector struct {
 	// of order and end the wrong broadcast.
 	eventSubOrder sync.Map // broadcasterID -> *sync.Mutex
 
+	// eventSubCreated holds the ids of the EventSub subscriptions this process
+	// created and Twitch still lists (see eventSubCallbackStale). Touched only
+	// by reconcileEventSub, which runs on one goroutine.
+	eventSubCreated map[string]bool
+
 	mu     sync.Mutex
 	health map[string]*legHealth
 
@@ -407,12 +412,32 @@ func (d *Detector) WebSubEnabled() bool {
 	return d != nil && d.cfg.YouTube.Enabled && d.cfg.YouTube.WebSub
 }
 
-func (d *Detector) twitchCallbackURL() string {
+// twitchCallbackBase is the EventSub callback without its query: where the
+// reachability probe knocks, and - host and path - what makes a subscription
+// this deployment's (callbackOwner).
+func (d *Detector) twitchCallbackBase() string {
 	return strings.TrimRight(d.cfg.PublicBaseURL, "/") + TwitchEventSubPath
 }
 
-func (d *Detector) webSubCallbackURL() string {
+// twitchCallbackURL is the callback subscriptions are created with: the base
+// plus a fingerprint of eventSubSecret (eventSubKeyFingerprint), which is how
+// the reconciler tells a subscription made with another secret.
+func (d *Detector) twitchCallbackURL() string {
+	return d.twitchCallbackBase() + "?" + eventSubCallbackKeyParam + "=" + eventSubKeyFingerprint(d.cfg.Twitch.EventSubSecret)
+}
+
+// webSubCallbackBase is the WebSub callback without its token, for the
+// reachability probe: the probe is answered before the token is looked at,
+// and its failure log names the URL, which must not carry the token.
+func (d *Detector) webSubCallbackBase() string {
 	return strings.TrimRight(d.cfg.PublicBaseURL, "/") + YouTubeWebSubPath
+}
+
+// webSubCallbackURL is the callback hub subscriptions are made for: the base
+// plus the token the verification handshake must carry
+// (CheckWebSubCallbackToken).
+func (d *Detector) webSubCallbackURL() string {
+	return d.webSubCallbackBase() + "?" + WebSubCallbackTokenParam + "=" + d.websub.CallbackToken()
 }
 
 // Start launches every enabled leg. Safe to call once; later calls are no-ops.
@@ -489,6 +514,13 @@ func (d *Detector) Close() error {
 //
 // Printed at startup because the failure it predicts is otherwise only visible
 // hours later, as a staleness alert with no obvious cause.
+//
+// The restart passes (discoverySchedule) are left out: they scale with how
+// many streams end in a day rather than with time, and read only the channel
+// whose stream ended - one unit, or two with a members-only playlist, every
+// ytRestartDiscovery for ytRestartBoost, about 50 to 100 units a stream end.
+// For a channel with no members-only playlist, the unit a pass this assumes
+// and never spends (hundreds a day) covers that several times over.
 func (d *Detector) logQuotaProjection() {
 	if !d.cfg.YouTube.Enabled || len(d.ytTargets) == 0 {
 		return

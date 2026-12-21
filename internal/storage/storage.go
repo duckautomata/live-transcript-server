@@ -2,11 +2,18 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 
 	"live-transcript-server/internal/config"
 )
+
+// ErrNotFound is wrapped by Get when the key holds no object, on every
+// backend. It separates "this media is gone" - a stale link, or a chunk the R2
+// lifecycle already expired - from a storage outage, so a caller can answer a
+// client's 404 without paging the operator.
+var ErrNotFound = errors.New("object not found")
 
 // Storage defines the interface for media file storage operations.
 type Storage interface {
@@ -16,7 +23,8 @@ type Storage interface {
 	// Returns the public URL or file path.
 	Save(ctx context.Context, key string, data io.Reader, contentLength int64) (string, error)
 
-	// Get retrieves data from the underlying storage.
+	// Get retrieves data from the underlying storage. A missing key returns
+	// an error wrapping ErrNotFound.
 	Get(ctx context.Context, key string) (io.ReadCloser, error)
 
 	// GetURL returns the public URL for the given key.
@@ -29,12 +37,6 @@ type Storage interface {
 
 	// StreamExists checks if the stream data exists in storage
 	StreamExists(ctx context.Context, key string) (bool, error)
-
-	// List returns the keys of every object directly under prefix. It is for
-	// the objects whose names cannot be derived - a stream's VOD render is
-	// named with a random ID, so it has to be looked up. Missing prefixes list
-	// as empty rather than erroring.
-	List(ctx context.Context, prefix string) ([]string, error)
 
 	IsLocal() bool
 }

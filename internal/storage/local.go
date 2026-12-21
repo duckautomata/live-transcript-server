@@ -2,8 +2,10 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -81,7 +83,14 @@ func (s *LocalStorage) Get(ctx context.Context, key string) (io.ReadCloser, erro
 	if err != nil {
 		return nil, err
 	}
-	return os.Open(fullPath)
+	f, err := os.Open(fullPath)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Errorf("%w: %w", ErrNotFound, err)
+		}
+		return nil, err
+	}
+	return f, nil
 }
 
 func (s *LocalStorage) GetURL(key string) string {
@@ -101,33 +110,6 @@ func (s *LocalStorage) DeleteFolder(ctx context.Context, key string) error {
 
 func (s *LocalStorage) IsLocal() bool {
 	return true
-}
-
-// List returns the keys of the files directly inside prefix's directory.
-// Subdirectories are skipped: callers want objects, and the layout never nests
-// past {channel}/{stream}/{kind}/.
-func (s *LocalStorage) List(ctx context.Context, prefix string) ([]string, error) {
-	fullPath, err := s.resolve(prefix)
-	if err != nil {
-		return nil, err
-	}
-	entries, err := os.ReadDir(fullPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("failed to list %s: %w", prefix, err)
-	}
-
-	dir := ensureTrailingSlash(prefix)
-	var keys []string
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		keys = append(keys, dir+entry.Name())
-	}
-	return keys, nil
 }
 
 func (s *LocalStorage) StreamExists(ctx context.Context, key string) (bool, error) {

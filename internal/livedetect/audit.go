@@ -327,10 +327,11 @@ func (d *Detector) reportAuditMiss(report *searchAuditReport, key, videoID strin
 // broadcast for to that broadcast's id.
 //
 // Only a broadcast the watchlist still tracks counts. The state poller is what
-// ends a ledger row, and it can only do that for an id it is watching; a row
-// whose id was dropped (a stream deleted while live, say) can keep ended_at =
-// 0 indefinitely, and trusting it would exempt that channel from the audit for
-// as long as it stands.
+// ends a ledger row, and it can only do that for an id it is watching. A row
+// whose id the watchlist drops is ended as it goes (endDroppedBroadcasts), but
+// one it never held - the ledger could not be read at startup, say - can keep
+// ended_at = 0 indefinitely, and trusting it would exempt that channel from the
+// audit for as long as it stands.
 //
 // A ledger that cannot be read skips nothing: the audit is exactly what should
 // run when detection's own record is in doubt, and the price is a few search

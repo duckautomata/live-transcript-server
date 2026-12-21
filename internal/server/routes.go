@@ -7,7 +7,6 @@ import (
 	"regexp"
 
 	"live-transcript-server/internal/livedetect"
-	"live-transcript-server/internal/metrics"
 )
 
 // validIDPattern matches the identifier format used for channel keys, stream
@@ -26,7 +25,10 @@ func isValidID(s string) bool {
 // RegisterRoutes registers every endpoint on mux. Routes are grouped by
 // audience - worker (X-API-Key), admin (X-Admin-Key), public - and each
 // audience maps to one handlers_*.go file. A new endpoint is one handler in
-// the matching file plus one line here.
+// the matching file plus one line here. A route whose requests stay open
+// (a WebSocket, a long poll) is wrapped in longLived, outermost, so the
+// request metrics leave it out of the in-flight gauge and the latency
+// histogram (see MetricsMiddleware).
 func (app *App) RegisterRoutes(mux *http.ServeMux) {
 	slog.Info("registering endpoints", "func", "RegisterRoutes")
 
@@ -38,7 +40,7 @@ func (app *App) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /{channel}/media/{streamID}/{id}", app.apiKeyMiddleware(app.withChannel(app.mediaHandler)))
 	mux.HandleFunc("GET /{channel}/statuscheck", app.apiKeyMiddleware(app.withChannel(app.statuscheckHandler)))
 	mux.HandleFunc("POST /status", app.apiKeyMiddleware(app.workerStatusHandler))
-	mux.HandleFunc("GET /events", app.apiKeyMiddleware(app.getEventsHandler))
+	mux.HandleFunc("GET /events", longLived(app.apiKeyMiddleware(app.getEventsHandler)))
 	mux.HandleFunc("GET /{channel}/incoming", app.apiKeyMiddleware(app.withChannel(app.getIncomingHandler)))
 	mux.HandleFunc("DELETE /{channel}/incoming", app.apiKeyMiddleware(app.withChannel(app.deleteIncomingHandler)))
 	mux.HandleFunc("POST /{channel}/restart", app.apiKeyMiddleware(app.withChannel(app.postRestartHandler)))
@@ -48,7 +50,7 @@ func (app *App) RegisterRoutes(mux *http.ServeMux) {
 	// Admin UI + admin-key protected routes (X-Admin-Key, per channel)
 	mux.HandleFunc("GET /{channel}/ui", app.withChannel(app.adminUIHandler))
 	mux.HandleFunc("GET /{channel}/admin/info", app.withAdminChannel(app.getAdminInfoHandler))
-	mux.HandleFunc("GET /{channel}/admin/poll", app.withAdminChannel(app.adminPollHandler))
+	mux.HandleFunc("GET /{channel}/admin/poll", longLived(app.withAdminChannel(app.adminPollHandler)))
 	mux.HandleFunc("POST /{channel}/admin/incoming", app.withAdminChannel(app.postAdminIncomingHandler))
 	mux.HandleFunc("DELETE /{channel}/admin/incoming", app.withAdminChannel(app.deleteAdminIncomingHandler))
 	mux.HandleFunc("POST /{channel}/admin/restart", app.withAdminChannel(app.postAdminRestartHandler))
@@ -56,8 +58,6 @@ func (app *App) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /{channel}/admin/stream/{streamID}", app.withAdminChannel(app.deleteAdminStreamHandler))
 	mux.HandleFunc("POST /{channel}/admin/stream/{streamID}", app.withAdminChannel(app.postAdminStreamHandler))
 	mux.HandleFunc("POST /{channel}/admin/stop", app.withAdminChannel(app.postAdminStopHandler))
-	mux.HandleFunc("GET /{channel}/admin/vod/{streamID}", app.withAdminChannel(app.getAdminVodHandler))
-	mux.HandleFunc("POST /{channel}/admin/vod/{streamID}", app.withAdminChannel(app.postAdminVodHandler))
 	mux.HandleFunc("GET /{channel}/admin/membership", app.withAdminChannel(app.getAdminMembershipHandler))
 	mux.HandleFunc("POST /{channel}/admin/membership", app.withAdminChannel(app.postAdminMembershipHandler))
 	mux.HandleFunc("DELETE /{channel}/admin/membership", app.withAdminChannel(app.deleteAdminMembershipHandler))
@@ -131,7 +131,7 @@ func (app *App) RegisterRoutes(mux *http.ServeMux) {
 	// and healthy, and what was recently detected. Stream titles and links
 	// are public already; leg error text is not included.
 	mux.HandleFunc("GET /{channel}/livedetect", app.withChannel(app.getLiveDetectHandler))
-	mux.HandleFunc("GET /{channel}/websocket", app.withChannel(app.wsHandler))
+	mux.HandleFunc("GET /{channel}/websocket", longLived(app.withChannel(app.wsHandler)))
 	mux.HandleFunc("GET /{channel}/stream/{streamID}/{type}/{filename}", app.withChannel(app.streamHandler))
 	mux.HandleFunc("GET /{channel}/download/{streamID}/{type}/{filename}", app.withChannel(app.downloadHandler))
 	mux.HandleFunc("GET /{channel}/frame/{streamID}/{filename}", app.withChannel(app.getFrameHandler))
@@ -144,7 +144,7 @@ func (app *App) RegisterRoutes(mux *http.ServeMux) {
 // resolved channel.
 type channelHandler func(w http.ResponseWriter, r *http.Request, cs *ChannelState)
 
-// withChannel resolves the {channel} path value once - 404, metric, and log
+// withChannel resolves the {channel} path value once - 404 and log
 // on failure - and passes the channel state to the handler. Every handler on
 // a /{channel}/... route uses this instead of repeating the lookup.
 func (app *App) withChannel(h channelHandler) http.HandlerFunc {
@@ -153,7 +153,6 @@ func (app *App) withChannel(h channelHandler) http.HandlerFunc {
 		cs, ok := app.Channels[key]
 		if !ok {
 			http.Error(w, "Channel not found", http.StatusNotFound)
-			metrics.Http400Errors.Inc()
 			slog.Warn("invalid channel name", "key", key, "path", r.URL.Path)
 			return
 		}
@@ -205,8 +204,11 @@ func CorsMiddleware(next http.Handler) http.Handler {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS, PUT, DELETE")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-API-Key, X-Admin-Key, Authorization")
-		// Expose headers so clients can read them (e.g. filename from Content-Disposition)
-		w.Header().Set("Access-Control-Expose-Headers", "Content-Disposition")
+		// Expose headers so clients can read them: the filename from
+		// Content-Disposition, the wait on a 429 or 503 from Retry-After,
+		// and from X-Clip-Error (clipErrorHeader) that a clip or trim 500
+		// was the job running out of time.
+		w.Header().Set("Access-Control-Expose-Headers", "Content-Disposition, Retry-After, X-Clip-Error")
 		// Cache the preflight response for 24 hours to reduce OPTIONS requests
 		w.Header().Set("Access-Control-Max-Age", "86400")
 

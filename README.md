@@ -55,12 +55,16 @@ The main functions are explained in [Flows](#flows) and [Events](#events). The m
 Stream Start
 - worker calls /{key}/activate?data...
 - Server updates data with the new stream and broadcasts details to all clients
+- 200 means the stream was activated, 208 that it already was the live stream (nothing to do), and 500 a database error: the stream was not activated and the worker should retry.
+- With R2 storage, a new stream also gets a small marker object under {key}/{stream}/raw/ so the bucket's lifecycle rule ages it out like any other stream, even one with mediaType none. The marker write and the R2 reconcile run in the background; the worker's request never waits on R2.
 
 Stream is running
 - Worker calls /{key}/update with the new transcript line and media.
 - if the received line has the correct ID (next in line), the server adds the new line to its local data, saves the media to file, then broadcasts the new line to all clients
 - else, that means the Server and Worker are out of sync. To fix this, the server responds with 409, telling the worker to call to upload, which will reset the server state to the client's current state.
     + We expect there to be missing data if the Server and Client go out of sync. But we'll let the Client figure that out on how to proceed.
+- A line for a stream the server has no record of (its activation never landed) also gets a 409, so the worker's full-state sync creates the stream instead of the line being stored against nothing.
+- Media uploads for a line are independent requests: a worker retry that overlaps a still-running upload of the same line works on its own temp files, and the last one to finish is the media the line points to.
 
 Fixing out-of-sync issue
 - worker calls /{key}/upload with its entire current state.
@@ -71,12 +75,19 @@ Fixing out-of-sync issue
 Stream ends
 - worker calls /{key}/deactivate?data...
 - server updates live to false and broadcasts details to all clients
+- 200 means the stream was ended, 208 that there was nothing to end (not the current stream, or already ended), and 500 a database error: the stream is still live and the worker should retry.
 
 #### From client
 New connection
-- Client calls /ws/{key}
-- connection turns into a WebSocket
-- hardRefresh(conn) is called, and the current state is sent to the client
+- Client opens a WebSocket to /{key}/websocket.
+- The server sends the current state: a `partialSync` with the newest 100 lines (only when the transcript is longer), then the full `sync`, then `pastStreams` (when there are any). After that the client gets every broadcast.
+- Every viewer is sent the same sync, so the server builds it once and shares it until the next write changes it (a line, a /sync, media, activation, deactivation, an admin edit or delete, an R2 reconcile). In a reconnect storm the transcript is read, encoded and compressed once, not once per viewer. `lt_ws_sync_total{key,result}` counts how each viewer's sync was served (`cached`, `built`, `failed`) and `lt_ws_sync_build_duration_seconds{key}` times each build.
+- Each write that viewers are told about holds the channel's feed lock across its commit and broadcast, and a joining viewer holds it while it takes its sync and registers. So a line committed while a viewer joins is either in its sync or sent to it after the sync - never lost, never twice.
+- Messages are compressed (permessage-deflate) at the fastest level: on a 10k-line sync it takes about 7 ms against 14 ms at the default level and 96 ms at the best, for 14% and 19% more bytes, and the VPS is CPU-bound.
+
+Pings and misbehaving clients
+- The client sends `ping` and the server answers `pong`. That is all a client is expected to send.
+- A client that sends a malformed frame or a ping without its data object, or that sends frames faster than a small budget (a burst of 10, then one every 2 seconds; WebSocket-level ping and pong frames count too), is closed with a policy-violation close frame. A client that stops reading is dropped when its queue fills or a write to it takes longer than 60 seconds. None of this is logged above Debug, since any anonymous client could otherwise flood the log. `lt_websocket_disconnects_total{reason}` counts every such drop by cause (`send_queue_full`, `pong_queue_full`, `write_timeout`, `too_many_frames`, `malformed_frame`, `frame_too_large`; see Metrics Notes). `lt_websocket_errors` covers the write timeouts and the protocol drops, but not the queue-full drops.
 
 Missing data
 - Currently, there is no support to update any missing data
@@ -87,20 +98,16 @@ The client wants to resync the entire state.
 
 ### Events
 #### Server to Client
-- refresh to add a new line
-- hardrefresh to update the entire state
-- newstream when a new stream starts. Reset client state.
-- status when the status of a current stream changes.
-- error when there is some error with the server.
-
-#### Message structure
-All messages will start with `![]` and split up the parts of the message with `\n` except for hardrefresh, which will send the entire transcript data as a JSON for simplicity.
-
-The goal of this message structure is to minimize data being sent between the server and the client. It also minimizes the computation time needed to generate the message. JSON is very slow.
-- ![]refresh\n{id}\n{line_timestamp}\n{upload_time_ms}\n{process_start_timestamp_ms}\n{timestamp_1}\n{text_1}\n{timestamp_2}\n{text_2} ...
-- ![]newstream\n{streamId}\n{streamTitle}\n{startTimeUnix}\n{mediaType}\n{isLive}
-- ![]status\n{streamId}\n{streamTitle}\n{isLive}
-- ![]error\n{errorType}\n{message}
+Every message is a JSON object `{"event": ..., "data": ...}`; the events and their payloads are defined in `internal/ws/events.go`.
+- `partialSync` / `sync` - the current stream and its transcript, sent on connect.
+- `newLine` - a line was added.
+- `newStream` - a new stream started. Reset client state.
+- `status` - the current stream went live or ended.
+- `newMedia` - media became available for lines (the stream's latest available files).
+- `pastStreams` - the list of ended streams.
+- `updatedStream` - an admin edited a stream's details.
+- `deletedStream` - an admin deleted a stream.
+- `pong` - the answer to the client's `ping`.
 
 ### Live Detection
 
@@ -183,7 +190,11 @@ Discovery is the one cost that scales with channel count and is paid whether or
 not anyone streams (up to two quota units per channel per cycle), so
 `discoverySeconds` must be scaled with the number of YouTube channels; the
 startup log prints the projection and warns when it leaves too little headroom
-for the fast ladder.
+for the fast ladder. For 30 minutes after one of its YouTube broadcasts ends, a
+channel's playlists are also read every 30 seconds between full passes, so a
+restart's new video id is found quickly. Only that channel is read - about 50
+units a stream end, twice that with a members-only playlist - and the
+projection leaves this out.
 
 Each discovery pass reads two playlists per channel: the public uploads
 playlist and the members-only playlist (`UUMO...`). YouTube lists members-only
@@ -244,7 +255,12 @@ what can still be detected:
   after five consecutive misses, also not negative-cached, so one that comes
   back is rediscovered. The exception is a members-only id while `videos.list`
   has never answered for any members-only video: it gets a negative cache of
-  its own, or it would be re-seeded and re-polled forever.
+  its own, or it would be re-seeded and re-polled forever. A broadcast seen
+  live that goes this way - a stream privated or deleted as it ends - is never
+  seen "ended", so its end is reported as it is dropped; otherwise its ledger
+  row would read as live forever. The same holds for any other drop of a
+  broadcast seen live, and rows left live by earlier versions are ended this
+  way on the first start after upgrading.
 
 Every drop other than an ended video is logged with the video id, the channel
 key, a `reason` (`aged-upcoming`, `aged-unknown`, `unreturned`), the state it
@@ -257,6 +273,31 @@ Google cannot send an API key - and verify an HMAC over the raw request body:
 
 - `POST /livedetect/twitch/eventsub`
 - `GET,POST /livedetect/youtube/websub`
+
+The callbacks registered with Twitch and the hub carry a query string derived
+from their secrets, so an edge rule on these paths must let a query through:
+
+- **EventSub, `?v=`** - a short fingerprint of `eventSubSecret`. Twitch never
+  returns a subscription's secret, so this is how a subscription made with an
+  earlier one is recognised: the reconciler deletes and recreates it about ten
+  seconds after startup, instead of keeping a subscription whose every
+  notification fails its signature check. A deployment owns the subscriptions
+  whose callback has its host and path and never deletes another's, but
+  Twitch allows one subscription per event type and broadcaster per app,
+  whatever its callback: where two deployments sharing an app watch the same
+  channel, only the first gets notifications, and the other logs, alerts and
+  counts the rest as `elsewhere` in `lt_livedetect_eventsub_subscriptions`.
+  Give each deployment its own Twitch app. A subscription with this
+  deployment's own fingerprint at another address (after a `publicBaseUrl`
+  change) is replaced at once, so deployments sharing an app must at least
+  use different `eventSubSecret`s.
+- **WebSub, `?token=`** - a token derived from `webSubSecret` that only this
+  server's own subscribe requests name. The hub's verification handshake is
+  confirmed only through it, so nobody else can subscribe the callback with a
+  secret of their own and leave real pushes failing. Pushes are checked by
+  signature as before; a push to the token-less callback of earlier versions is
+  accepted until that subscription lapses, and one to a callback with another
+  token (from before a secret change) is acknowledged and dropped.
 
 **Behind a CDN, exempt `/livedetect/` from bot protection.** Twitch and the
 WebSub hub both send as `Go-http-client/1.1` from cloud IPs - exactly what bot
@@ -398,21 +439,45 @@ before accounts existed show there as *legacy admin* and can only be deleted.
   checkbox that the credentials are saved. A lost password is a lost
   account; the operator can delete it so the username is free again, but
   cannot get into it.
-- Sign-in is limited per address, and after a few wrong passwords the
+- Sign-in is limited per address (an IPv6 client counts by its /56, the
+  block one customer is usually given, so it cannot dodge the limits by
+  hopping networks), and after a few wrong passwords the
   (username, address) pair waits a doubling interval (one minute up to an
   hour) that is forgotten once it is left alone. The wait is per address and
   per name typed - a stranger cannot lock a shared account's owners out from
   somewhere else, and an unknown username waits exactly like a real one, so
   neither the wait nor the answer says which usernames exist. A wrong
   username and a wrong password get the same answer after the same work.
-  Password checks behind a session (change password, delete account) go
-  through the same limits, and the number of password hashes in flight is
-  capped process-wide so a flood cannot take the box's memory. Behind a
-  proxy, set `accounts.trustedProxies` so the forwarded client address is
-  believed only from it. A lock always expires on its own (the wait is at
-  most an hour, and the failure count is forgotten after an hour of quiet);
-  the operator can also clear it from the site admin page, and a restart
-  clears every lock since they live in memory.
+- On top of that, wrong passwords against one username share an
+  account-wide budget, whatever address they come from: 20 are free, then
+  one more every 5 minutes, so an attacker rotating through a large address
+  pool gets about a dozen guesses an hour at an account rather than as
+  many as the server can hash. While the budget is spent, a sign-in from an
+  address the account is not known to use waits for the next allowance
+  (`429` with `Retry-After`, at most 5 minutes). An address the account is
+  known to use is never held back: one that gave its right password in the
+  last 30 days (recorded in the database, so neither a restart nor signing
+  out forgets it; a password change keeps only the changer's) or one a
+  current session signed in from. Its typos do not count against the
+  budget either, so a stranger cannot lock a mod team out from where it
+  usually signs in, and existing sessions are never affected. The limit of
+  this: an attacker who spends each allowance as soon as it frees keeps a
+  member signing in from somewhere new - or whose address changed - out
+  for as long as the attack lasts, and the operator's unlock buys only
+  about 20 attempts before the budget is drained again. Unknown usernames
+  have budgets exactly like real ones.
+- Password checks behind a session (change password, delete account) go
+  through the per-address limit and lockout, but not the account budget, so
+  a signed-in member can still change the password while someone keeps the
+  budget spent. A session that gives 10 wrong passwords there, from
+  however many addresses, is signed out instead. The number of password
+  hashes in flight is capped process-wide so a flood cannot take the box's
+  memory. Behind a proxy, set `accounts.trustedProxies` so the forwarded
+  client address is believed only from it. A lock always expires on its own
+  (the wait is at most an hour, and the failure count is forgotten after an
+  hour of quiet; the account budget refills by itself); the operator can
+  also clear both from the site admin page, and a restart clears every lock
+  since they live in memory.
 - What accounts do with their own events (create, edit, pause, delete, test
   send) is written to the server log with the account named and the webhooks
   masked, but not to the admin audit webhook: that log is for operator
@@ -426,7 +491,8 @@ webhook and session counts, the channels it posts on, when it signed up, last
 signed in and was last active, and its last delivery error; each account's
 events can be expanded (webhooks masked, as everywhere outside the owner's
 editor) and deleted one by one. Per account it can **unlock** (forget every
-address's failed attempts against the username), **sign out everywhere**,
+address's failed attempts against the username and refill its account-wide
+budget), **sign out everywhere**,
 **disable** with a reason (sign-in and every session are refused with the
 reason, the account's events stop firing but are kept, and the channel admin
 pages label them *(disabled)*), **enable**, **delete events** and **delete the
@@ -451,6 +517,9 @@ and refused by config validation.
   `{description}` is all of it, `{description:1}` the first line, and
   `{description:3}` the first 3 lines of text (any count from 1 to 99; blank
   lines don't count). It is blank on Twitch, which has no descriptions.
+  A field (the message, or the embed's title, description or footer) can
+  use `{description}` at most 3 times; a rule saved before that limit
+  renders its first 3 uses and leaves the rest blank.
   `{game}` is the other way round: the Twitch category being streamed
   (Minecraft, Just Chatting), blank on YouTube. A line whose placeholders
   all came up blank, and that has no words left on it (an emoji or a quote
@@ -487,7 +556,11 @@ and refused by config validation.
   example title if none was recorded, marked as such; a test send of it goes
   out as the detection stands. Only a hand-built local binary (no `VERSION`
   set) falls back to a stand-in video when nothing has been detected; a
-  deployment previews blank details instead.
+  deployment previews blank details instead. Previews are limited to 120 a
+  minute per account (`429` past it), and renders share a small pool of
+  slots across the server (`503` when none frees within a second); both
+  answers carry `Retry-After`, so the editor can keep its last preview and
+  try again.
 
 These webhooks reach thousands of people, so nothing but a rendered
 announcement of a real observation - or an explicit test by the account that
@@ -516,6 +589,44 @@ When the client requests a clip (either audio or video) between and including tw
 2. use FFmpeg to convert the `.raw` file into the requested media type file (either `.mp3` for audio or `.mp4` for video)
 3. delete the merged `.raw` file and respond with that new file. Which is guaranteed to be a valid media file.
 
+`POST /{key}/trim` cuts an existing clip down to a sub-range (a stream copy, no re-encode) and stores the result as a new clip.
+
+#### Clip and trim limits
+Both endpoints are public and run FFmpeg on the server, which shares its CPU and disk with the worker's per-line media ingest. So they are bounded:
+- **Per address:** 10 clips and 30 trims a minute, and at most 2 clip or trim requests running or waiting for a slot at once, so one address cannot hold every slot and the queue behind them. Past either the server answers `429` with a `Retry-After` header (seconds). An IPv6 client counts by its /56.
+- **Process-wide:** at most `clips.maxConcurrent` jobs (default 2) run at once, across every channel. A request that finds them all busy waits up to 15 seconds for one, then gets `503` with `Retry-After: 10`.
+- **Shared work:** identical requests that arrive while the first is still running (same channel, stream, range and format) share that one job and all get the same `clip_id`.
+- **Cancellation:** a job stops, FFmpeg included, once every request waiting on it has disconnected.
+- **Timeout:** a job gets 100 seconds from its start, the wait for a slot included. Past that it stops, FFmpeg included, and every request still waiting on it gets `500` with the header `X-Clip-Error: timeout`. 100 seconds keeps the server's own answer ahead of Cloudflare's proxy read timeout (125 seconds, which only Enterprise plans can raise), which would otherwise show Cloudflare's `524` page. It is a `500` with a marker rather than a `504` because Cloudflare serves its own branded page in place of an origin's `502` or `504` (passing the origin's page through is an Enterprise-only setting). That page lacks the server's CORS headers, so the site, on another origin, would see only a network error. Cloudflare passes a `500` through as sent, and CORS exposes `X-Clip-Error` (with `Content-Disposition` and `Retry-After`), so the site can tell a timeout from any other fault and suggest a shorter range.
+- **Request body:** at most 4 KiB.
+
+The worker's `/media` uploads are not subject to any of this.
+
+Status codes, all with a plain-text body except the 200:
+
+| Status | When |
+| --- | --- |
+| `200` | `{"status": "success", "clip_id": "..."}` |
+| `400` | Malformed or oversized JSON, an invalid ID, type, format or range, or an mp4 clip of a stream that has no video |
+| `404` | The stream does not exist, some lines in the range have no media, the media has expired from storage, or (trim) the source clip is not there |
+| `429` | The address has used up its limit, or already has 2 requests in progress; see `Retry-After` |
+| `503` | Every job slot is busy, or the server is restarting; see `Retry-After` |
+| `500` with `X-Clip-Error: timeout` | The job ran past its 100 seconds: `Making the clip took too long. Try a shorter range, or try again later.` (the same text for a trim). No `Retry-After`. Alerted on Discord. |
+| `500` | Any other server fault (storage, FFmpeg, a panic in the job). No `X-Clip-Error`. Alerted on Discord. |
+
+Only the `500`s are alerted on, timeouts included, once per job however many requests share it.
+
+`lt_500_errors` counts every 5xx, so the deliberate `503`s are in it too. To tell them apart from the `500`s, use `lt_http_requests_total{route=~"POST /\\{channel\\}/(clip|trim)",code="503"}` (busy slots, and the 503s answered while the server restarts; `lt_clip_rejections_total{reason="busy"}` has only the busy ones). Timed-out jobs are `500`s like any other fault, so `code="500"` counts them too; `lt_clip_timeouts_total` counts them on their own, once per job. They are faults, not rejections, so `lt_clip_rejections_total` leaves them out. A `500` is counted once per response: a job two requests share that times out is one alert, two `500`s and one timeout in `lt_clip_timeouts_total`. The first request's `500` counts as `500` even if its client has already gone, since it is the one alerted on; any other answer to a client that has gone counts as `499`.
+
+The limits have metrics of their own, all with `kind` = `clip` or `trim` and all present at zero from startup:
+- `lt_clip_rejections_total{kind,reason}` counts the requests each limit turned away before any work ran: `rate_limited` (the per-minute limit, 429), `in_flight_cap` (2 requests already in progress from the address, 429) and `busy` (no slot within 15 seconds, 503; every request sharing the job counts). Bad requests, callers that left, jobs stopped by a restart and jobs that timed out are not in it.
+- `lt_clip_jobs{kind,state}` is the jobs `waiting` for a slot and `running` in one. A job is one run of the work, which identical requests share, so it can be lower than the number of requests in progress.
+- `lt_clip_jobs_shared_total{kind}` counts the requests that joined an identical job already in progress instead of starting their own.
+- `lt_clip_timeouts_total{kind}` counts the jobs stopped by the 100-second timeout, the wait for a slot included. It counts jobs, not requests: a timed-out job that two requests share counts once here and as two `500`s in `lt_http_requests_total`.
+
+#### Scratch files
+Clip, trim and worker-media conversions write their intermediate files to `tmp/_scratch`, never next to `server.db`. The server empties that folder on every start, so a restart or crash in the middle of a job leaves nothing behind. Earlier versions wrote these files straight into `tmp/`; on start the server also removes any left there (top-level `.raw`, `.m4a`, `.mp3`, `.mp4` and `.jpg` files and `merge_*` folders that are not a channel's), logging how many and how much space that freed. Do not name a channel `_scratch`: the server refuses to start with one, since its media folder would be wiped.
+
 ## Development
 
 ### Code Layout
@@ -542,7 +653,8 @@ obvious home:
 Rules of thumb for extending it:
 - **New endpoint** → a handler in the matching `internal/server/handlers_*.go` file plus one line in `routes.go` (use `withChannel` / `withAdminChannel` for `/{channel}/...` routes).
 - **New admin mutation** → after the write succeeds, `app.bumpAdminChange` to wake the long polls and `app.notifyAdminAction` to record it in the Discord admin audit log (read-only admin endpoints deliberately do neither).
-- **New WebSocket event** → a constant + payload struct in `internal/ws/events.go`, then `Hub.Broadcast` at the emitting site.
+- **New WebSocket event** → a constant + payload struct in `internal/ws/events.go`, then `Hub.Broadcast` at the emitting site, under the channel's feed lock (`cs.lockFeed`, see `internal/server/feed.go`).
+- **New write that changes what a viewer's sync holds** (the current stream, its transcript or media, the past streams) → hold `cs.lockFeed()` across the commit and its broadcast. The lock also discards the shared sync; a write made without it leaves every later viewer joining with stale state.
 - **New table or query** → `internal/store` only; handlers never see SQL.
 - **New integration** (Slack, etc.) → a new package like `internal/discord`, depending on small interfaces the server implements (see `discord.StreamSink`), wired in `server.NewApp`.
 - **New storage backend** → one file in `internal/storage` plus a case in its `New` factory.
@@ -619,3 +731,18 @@ Logs and current state are stored in the `tmp/` folder outside the container. Be
     - Here, you can add Prometheus as a datasource and start creating a dashboard. Make sure to use the `8090` port address.
 
 Important to note that Prometheus's data will reset every time you stop/start it. And Grafana's data/dashboards will reset if you run `./cleanup.sh`. So make sure that you have the your dashboards back up.
+
+### Metrics Notes
+Every metric is declared in `internal/metrics/metrics.go`, with its meaning in the help text. A few behave in ways a dashboard has to know about:
+- **HTTP requests.** `lt_http_requests_total{route,code}`, `lt_http_request_duration_seconds{route}` and `lt_http_requests_in_flight` cover every request, including the 404s and 405s the router answers itself (`route="unmatched"`) and CORS preflights (`route="OPTIONS (preflight)"`). `route` is the route pattern, such as `GET /{channel}/transcript/{streamID}`, never the raw path. Code `499` means the client left before the response was sent; an error answered to a client that had already left (a query canceled with the request comes back as a 500) is recorded as `499` too, so a viewer closing a tab never counts as a server error. `/metrics` is served outside all of this, so scrapes are never counted.
+- **Long-lived requests.** WebSocket connections and the `/events` and admin long polls are left out of the duration histogram and the in-flight gauge. They are still counted in `lt_http_requests_total` when they end; a WebSocket connection counts as `101`. `lt_active_connections` and `lt_connection_duration_seconds` cover the viewers.
+- **Error counters.** `lt_400_errors` and `lt_500_errors` count responses by status class, once each, for every route. `499` is in neither. Deliberate 503s, such as all clip slots busy, are in `lt_500_errors`: filter `lt_http_requests_total` by route and code to tell them apart. Clip and trim jobs that ran past their 100 seconds are answered with a `500` marked `X-Clip-Error: timeout`, so they count as `500`s; `lt_clip_timeouts_total` counts those jobs on their own. Faults alerted on Discord are reported once per fault, so one clip job failing (or timing out) for two callers is one alert and two counted 500s. A fault's response keeps its status in both counters even when the client had already left; any other error answered to a departed client is a `499`.
+- **Per-channel totals.** The `lt_total_*_per_key` counters and the `lt_transcript_fetch_lines` and `lt_past_stream_fetch_age_seconds` histograms exist at zero for every channel from startup, so `increase()` also counts the first event after a restart. Use `increase(...[$__range])` rather than the raw value: the raw value restarts from zero on every deploy.
+- **Deprecated per-stream gauges.** The `lt_stream_*_per_key` gauges are deprecated and will be removed. They reset when a channel's next stream starts and are lost on every restart. Use `increase()` of the matching `lt_total_*_per_key` counter instead.
+- **Live stream.** `lt_activated_streams_per_key{key,stream_id,stream_title}` has at most one series per channel while a stream is live, valued at its start time in unix seconds. It follows title edits and `/sync` retitles, and is rebuilt from the database at startup, so a stream that is live across a redeploy stays on the dashboard.
+- **Past-stream age.** `lt_past_stream_fetch_age_seconds` is observed whenever a viewer opens a past stream: the age is now minus the stream's activation time. Its buckets run from 30 minutes to 30 days, a day apart or closer within the 7-day R2 retention window. Fetches are rare, so read it as a distribution over a long range rather than as a rate.
+- **Build.** `lt_build_info{version}` is always 1, with one series for the running build's version. Every dev image reports `dev`, and a restart of the same build keeps its version, so a version change marks a production release but not every deploy or restart. For restart markers use `process_start_time_seconds`, as the dashboards do.
+- **WebSocket disconnects.** `lt_websocket_disconnects_total{reason}` counts every viewer once when its connection ends, under the first cause found: `client_closed` (it sent a close frame: closed the tab, navigated away, reconnected), `client_gone` (the connection ended without one, or was reset: network drop, device asleep, a proxy timing out), `too_many_frames`, `malformed_frame` and `frame_too_large` (dropped for breaking the protocol), `read_error` (any other read failure), `send_queue_full` and `pong_queue_full` (it stopped reading), `write_timeout` and `write_error` (a write to it timed out or failed), `sync_failed` (its sync could not be built; it was told to reconnect before it joined) and `shutdown`. Every reason exists at zero from startup. A viewer whose sync could not be built never joined, so it is not in `lt_total_connections`: all of `sync_failed`, and the rare `shutdown` that interrupted a sync.
+  - `shutdown`, and a sync failed by the shutdown, are counted only after the HTTP listener that also serves `/metrics` has closed, and the process exits right after, so they never reach Prometheus. The same goes for the session lengths (`lt_connection_duration_seconds`) of the viewers a shutdown drops. A deploy of the live server shows only as the restart and a reconnect burst in `lt_total_connections` and `lt_ws_sync_total`.
+  - A reverse-proxy reload or restart counts every viewer as `client_closed`: Caddy sends the backend a 1001 Going Away close frame for each proxied WebSocket when its config is unloaded (`caddy reload`, a recreated caddy container). A `client_closed` spike at such a moment is the proxy, not viewers closing tabs.
+- **WebSocket syncs.** `lt_ws_sync_total{key,result}` counts each joining viewer once: `cached` when the channel's shared sync was current, `built` when its connect built it (the viewers waiting meanwhile then count as `cached`), `failed` when the build failed and the viewer was disconnected. `lt_ws_sync_build_duration_seconds{key}` is observed for successful builds only, so its count matches `built`. Both exist at zero for every channel from startup. A high `built` share means writes are invalidating the sync faster than viewers join, which is normal during a live stream. The shared sync is also released when the channel's last viewer leaves (`releaseIdleSync`), so on a channel where viewers do not overlap every connect builds, with no write involved. Judge the ratio during bursts of joins (such as reconnects after a restart), where it should be close to 1.

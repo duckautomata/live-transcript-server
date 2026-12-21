@@ -214,7 +214,8 @@ const (
 	// dropUnreturned is an id videos.list left out of ytMaxConsecutiveMisses
 	// polls in a row it was due for: deleted, made private, or blocked. Dropped
 	// unretired; see MarkMissing for the members-only exception, which has a
-	// negative cache of its own.
+	// negative cache of its own. A broadcast seen live that goes this way has
+	// its end reported as it leaves (Detector.endDroppedBroadcasts).
 	dropUnreturned = "unreturned"
 )
 
@@ -238,6 +239,12 @@ type watchDrop struct {
 	// discovery will not re-seed it for ytRetiredMemory. It is never true for
 	// anything but dropEnded; retireLocked enforces that.
 	Retired bool
+	// SawLive and EndReported are the entry's flags of the same names. An
+	// entry seen live whose end was never reported is a ledger row still
+	// marked live, and leaving the watchlist is the last chance anything has
+	// to end it: see Detector.endDroppedBroadcasts.
+	SawLive     bool
+	EndReported bool
 }
 
 // dropRecord snapshots an entry as it leaves the watchlist.
@@ -250,7 +257,15 @@ func (e *watchEntry) dropRecord(reason string) watchDrop {
 		Scheduled:   e.Scheduled,
 		FirstSeen:   e.FirstSeen,
 		MembersOnly: e.MembersOnly,
+		SawLive:     e.SawLive,
+		EndReported: e.EndReported,
 	}
+}
+
+// endOwed reports whether the dropped entry was seen live and never had its
+// end reported, so its ledger row is still marked live.
+func (dr watchDrop) endOwed() bool {
+	return dr.SawLive && !dr.EndReported
 }
 
 // dropIDs reduces drop records to their ids, for the callers that only count

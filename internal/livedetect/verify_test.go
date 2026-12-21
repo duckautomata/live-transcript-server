@@ -5,8 +5,15 @@ import (
 	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"live-transcript-server/internal/config"
 )
 
 func twitchSig(secret, id, ts string, body []byte) string {
@@ -139,6 +146,87 @@ func TestWebSubTopicSecretIsPerTopicAndStable(t *testing.T) {
 	}
 	if (&WebSubClient{}).TopicSecret("t") != "" {
 		t.Error("an unconfigured client must derive no secret")
+	}
+}
+
+// The callback token is what ties a hub handshake to a subscribe request this
+// server made, so our requests must name the callback with it, only it may
+// pass the check, and it must survive a restart - while a different secret,
+// or none, must never produce it.
+func TestWebSubCallbackTokenIsOursAndStable(t *testing.T) {
+	var mu sync.Mutex
+	var callbacks []string
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.ParseForm()
+		mu.Lock()
+		callbacks = append(callbacks, r.Form.Get("hub.callback"))
+		mu.Unlock()
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	t.Cleanup(hub.Close)
+
+	d, err := New(config.LiveDetectConfig{
+		Enabled:       true,
+		PublicBaseURL: "https://example.test/live",
+		YouTube: config.LiveDetectYouTubeConfig{
+			Enabled: true, ApiKey: "k", WebSub: true, WebSubSecret: "base-secret",
+		},
+	}, testChannels(), &recordingSink{}, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { d.Close() })
+	d.websub.HubURL = hub.URL
+
+	if failed, _ := d.webSubRenewOnce(nil); len(failed) != 0 {
+		t.Fatalf("renewal failed for %v", failed)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(callbacks) != 1 {
+		t.Fatalf("callbacks = %v, want one subscribe", callbacks)
+	}
+	u, err := url.Parse(callbacks[0])
+	if err != nil {
+		t.Fatalf("callback %q: %v", callbacks[0], err)
+	}
+	if u.Host != "example.test" || u.Path != "/live"+YouTubeWebSubPath {
+		t.Errorf("callback = %q, want our base and path", callbacks[0])
+	}
+	token := u.Query().Get(WebSubCallbackTokenParam)
+	if len(token) != webSubCallbackTokenLen {
+		t.Fatalf("token %q is %d characters, want %d", token, len(token), webSubCallbackTokenLen)
+	}
+
+	if got := d.CheckWebSubCallbackToken(token); got != WebSubTokenValid {
+		t.Errorf("our own token = %v, want valid", got)
+	}
+	if got := d.CheckWebSubCallbackToken(""); got != WebSubTokenAbsent {
+		t.Errorf("no token = %v, want absent", got)
+	}
+	for _, other := range []string{
+		token[:len(token)-1] + "x",
+		NewWebSubClient("another-secret").CallbackToken(),
+		token + "0",
+	} {
+		if got := d.CheckWebSubCallbackToken(other); got != WebSubTokenInvalid {
+			t.Errorf("token %q = %v, want invalid", other, got)
+		}
+	}
+	if got := (*Detector)(nil).CheckWebSubCallbackToken(token); got != WebSubTokenInvalid {
+		t.Errorf("a nil detector judged %v, want invalid", got)
+	}
+
+	if NewWebSubClient("base-secret").CallbackToken() != token {
+		t.Error("the token must be the same after a restart, or the subscription stops verifying")
+	}
+	if (&WebSubClient{}).CallbackToken() != "" {
+		t.Error("an unconfigured client must derive no token")
+	}
+	// The reachability probe asks the bare callback: the token is never in a
+	// URL this server logs.
+	if strings.Contains(d.webSubCallbackBase(), token) {
+		t.Error("the probe's URL must not carry the token")
 	}
 }
 

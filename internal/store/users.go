@@ -167,8 +167,10 @@ func (s *Store) RecordLoginSuccess(ctx context.Context, id int64, now int64, reh
 // ChangePassword stores a new hash and ends every session but the one
 // making the change, in one transaction: whoever else had the old password
 // is out the moment the new one is in, with no window where the hash has
-// changed but their sessions still stand. Returns how many sessions ended.
-func (s *Store) ChangePassword(ctx context.Context, id int64, passwordHash string, now int64, keepSession int64) (int64, error) {
+// changed but their sessions still stand. The addresses on record for the
+// account (RecordLoginAddress) go too, but for keepAddress, the changer's:
+// they vouched for the old password. Returns how many sessions ended.
+func (s *Store) ChangePassword(ctx context.Context, id int64, passwordHash string, now int64, keepSession int64, keepAddress string) (int64, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
@@ -186,6 +188,14 @@ func (s *Store) ChangePassword(ctx context.Context, id int64, passwordHash strin
 	if err != nil {
 		return 0, err
 	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM login_addresses WHERE user_id = ? AND address != ?", id, keepAddress); err != nil {
+		return 0, err
+	}
+	if keepAddress != "" {
+		if _, err := tx.ExecContext(ctx, upsertLoginAddress, id, keepAddress, now); err != nil {
+			return 0, err
+		}
+	}
 	return ended, tx.Commit()
 }
 
@@ -202,6 +212,7 @@ func (s *Store) DeleteUser(ctx context.Context, id int64) error {
 		"DELETE FROM notification_log WHERE user_id = ?",
 		"DELETE FROM notification_events WHERE user_id = ?",
 		"DELETE FROM sessions WHERE user_id = ?",
+		"DELETE FROM login_addresses WHERE user_id = ?",
 		"DELETE FROM users WHERE id = ?",
 	} {
 		if _, err := tx.ExecContext(ctx, q, id); err != nil {
@@ -392,4 +403,72 @@ func (s *Store) CountUserSessions(ctx context.Context, userID int64, now int64) 
 		return 0, fmt.Errorf("counting sessions: %w", err)
 	}
 	return n, nil
+}
+
+const upsertLoginAddress = `
+	INSERT INTO login_addresses (user_id, address, last_at) VALUES (?, ?, ?)
+	ON CONFLICT(user_id, address) DO UPDATE SET last_at = MAX(last_at, excluded.last_at);`
+
+// RecordLoginAddress notes that address gave the account's right password at
+// now. Unlike a session row, the note outlives a sign-out; see IsKnownAddress.
+// An empty address is not recorded.
+func (s *Store) RecordLoginAddress(ctx context.Context, userID int64, address string, now int64) error {
+	if address == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, upsertLoginAddress, userID, address, now)
+	return err
+}
+
+// IsKnownAddress reports whether the account is known to use address: it gave
+// the account's right password from there at or after since
+// (RecordLoginAddress), or a session of the account - live, or expired but
+// not yet swept - signed in from there. Sign-in asks it to tell the account's
+// own members from a stranger when the account-wide password budget is spent
+// (auth.AccountThrottle); unlike the throttle's memory it survives a restart,
+// and unlike a session it survives signing out. An empty address, as sessions
+// from before addresses were recorded have, matches nothing.
+func (s *Store) IsKnownAddress(ctx context.Context, userID int64, address string, since int64) (bool, error) {
+	if address == "" {
+		return false, nil
+	}
+	var known bool
+	err := s.db.QueryRowContext(ctx, `
+	SELECT EXISTS(SELECT 1 FROM login_addresses WHERE user_id = ? AND address = ? AND last_at >= ?)
+		OR EXISTS(SELECT 1 FROM sessions WHERE user_id = ? AND address = ?)`,
+		userID, address, since, userID, address).Scan(&known)
+	if err != nil {
+		return false, fmt.Errorf("looking up known addresses: %w", err)
+	}
+	return known, nil
+}
+
+// CleanupLoginAddresses forgets addresses that have not given an account's
+// password since before. Returns how many were forgotten.
+func (s *Store) CleanupLoginAddresses(ctx context.Context, before int64) (int64, error) {
+	res, err := s.db.ExecContext(ctx, "DELETE FROM login_addresses WHERE last_at < ?", before)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// RecordSessionPasswordFailure counts a wrong password given to one of the
+// session's password checks, and returns the session's count so far (0 when
+// the session is gone).
+func (s *Store) RecordSessionPasswordFailure(ctx context.Context, sessionID int64) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx,
+		"UPDATE sessions SET password_failures = password_failures + 1 WHERE id = ? RETURNING password_failures", sessionID).Scan(&n)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	return n, err
+}
+
+// ResetSessionPasswordFailures clears the session's count of wrong passwords,
+// after it has given the right one.
+func (s *Store) ResetSessionPasswordFailures(ctx context.Context, sessionID int64) error {
+	_, err := s.db.ExecContext(ctx, "UPDATE sessions SET password_failures = 0 WHERE id = ? AND password_failures != 0", sessionID)
+	return err
 }

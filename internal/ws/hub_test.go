@@ -94,20 +94,22 @@ func TestReserveHonorsCap(t *testing.T) {
 func TestRemoveIsIdempotent(t *testing.T) {
 	h := NewHub("test-double-remove", 4)
 	c := addTestClient(t, h)
+	before := disconnectCounts()
 
 	if got := h.Connections(); got != 1 {
 		t.Fatalf("expected 1 connection, got %d", got)
 	}
 
-	if !h.Remove(c) {
+	if !h.Remove(c, DisconnectClientClosed) {
 		t.Error("first Remove returned false")
 	}
 	if got := h.Connections(); got != 0 {
 		t.Errorf("expected 0 connections after first Remove, got %d", got)
 	}
 
-	// Second Remove must not find the client or decrement the slot again.
-	if h.Remove(c) {
+	// Second Remove must not find the client, decrement the slot or count
+	// the client again - whatever reason it gives.
+	if h.Remove(c, DisconnectWriteError) {
 		t.Error("second Remove returned true")
 	}
 	if got := h.Connections(); got != 0 {
@@ -115,19 +117,20 @@ func TestRemoveIsIdempotent(t *testing.T) {
 	}
 
 	h.Wait()
+	expectDisconnects(t, before, DisconnectClientClosed, 1)
 }
 
 func TestTrySendAfterRemove(t *testing.T) {
 	h := NewHub("test-send-after-remove", 4)
 	c := addTestClient(t, h)
 
-	if !c.TrySend(Message{Event: EventPing, Data: EventPingPongData{Timestamp: 1}}) {
+	if !c.TrySend(mustPrepare(t, Message{Event: EventPing, Data: EventPingPongData{Timestamp: 1}})) {
 		t.Error("TrySend failed on a live client")
 	}
 
-	h.Remove(c)
+	h.Remove(c, DisconnectClientClosed)
 
-	if c.TrySend(Message{Event: EventPing, Data: EventPingPongData{Timestamp: 2}}) {
+	if c.TrySend(mustPrepare(t, Message{Event: EventPing, Data: EventPingPongData{Timestamp: 2}})) {
 		t.Error("TrySend succeeded after Remove")
 	}
 
@@ -141,7 +144,7 @@ func TestBroadcastDropsFullClient(t *testing.T) {
 	// register it by hand (Reserve + direct insert mirrors Add without the
 	// pump).
 	serverConn, _ := newTestConn(t)
-	c := &Client{conn: serverConn, send: make(chan Message, 1), done: make(chan struct{})}
+	c := &Client{conn: serverConn, send: make(chan *websocket.PreparedMessage, 1), done: make(chan struct{})}
 	if !h.Reserve() {
 		t.Fatal("Reserve failed while under capacity")
 	}
@@ -150,12 +153,14 @@ func TestBroadcastDropsFullClient(t *testing.T) {
 	h.mu.Unlock()
 
 	msg := Message{Event: EventStatus, Data: EventStatusData{StreamID: "s1"}}
-	if !c.TrySend(msg) {
+	if !c.TrySend(mustPrepare(t, msg)) {
 		t.Fatal("TrySend failed to fill the buffer")
 	}
 
 	// The buffer is now full: Broadcast must drop the client, not panic.
+	before := disconnectCounts()
 	h.Broadcast(msg)
+	expectDisconnects(t, before, DisconnectSendQueueFull, 1)
 
 	if got := h.ClientCount(); got != 0 {
 		t.Errorf("expected full client to be removed, ClientCount = %d", got)
@@ -163,7 +168,7 @@ func TestBroadcastDropsFullClient(t *testing.T) {
 	if got := h.Connections(); got != 0 {
 		t.Errorf("expected 0 connections after drop, got %d", got)
 	}
-	if c.TrySend(msg) {
+	if c.TrySend(mustPrepare(t, msg)) {
 		t.Error("TrySend succeeded on a dropped client")
 	}
 }
@@ -178,6 +183,7 @@ func TestConcurrentBroadcastRemoveTrySend(t *testing.T) {
 	}
 
 	msg := Message{Event: EventNewLine, Data: EventNewLineData{LineID: 1}}
+	pm := mustPrepare(t, msg)
 	var wg sync.WaitGroup
 
 	// Broadcasters.
@@ -197,7 +203,7 @@ func TestConcurrentBroadcastRemoveTrySend(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for range 100 {
-				c.TrySend(msg)
+				c.TrySend(pm)
 			}
 		}()
 	}
@@ -208,7 +214,7 @@ func TestConcurrentBroadcastRemoveTrySend(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				h.Remove(c)
+				h.Remove(c, DisconnectClientClosed)
 			}()
 		}
 	}
@@ -216,7 +222,7 @@ func TestConcurrentBroadcastRemoveTrySend(t *testing.T) {
 	wg.Wait()
 
 	for _, c := range clients {
-		h.Remove(c)
+		h.Remove(c, DisconnectClientClosed)
 	}
 	if got := h.ClientCount(); got != 0 {
 		t.Errorf("expected 0 clients after cleanup, got %d", got)

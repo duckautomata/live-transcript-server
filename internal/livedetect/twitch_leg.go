@@ -2,7 +2,11 @@ package livedetect
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/url"
@@ -481,14 +485,65 @@ func (d *Detector) runEventSubReconcile() {
 	}
 }
 
+// eventSubCallbackKeyParam is the query parameter of the EventSub callback
+// URL that carries eventSubKeyFingerprint. ServeMux routes on the path alone,
+// so it changes nothing about which handler answers.
+const eventSubCallbackKeyParam = "v"
+
+// eventSubKeyFingerprint identifies the secret a subscription was created
+// with: eight hex digits of an HMAC under it, far too few to help anyone guess
+// the secret, and enough that two secrets share one by chance once in four
+// billion.
+//
+// It exists because Twitch never returns a subscription's secret. Without it,
+// a subscription made with an earlier eventSubSecret looked exactly like a
+// current one, so after the secret was changed the reconciler kept it while
+// every notification it carried failed its signature check here and was
+// answered 403 - revocation included - until Twitch eventually gave up on it.
+// With it in the callback URL, such a subscription is recognised and replaced
+// on the reconciler's first pass, ten seconds after startup.
+func eventSubKeyFingerprint(secret string) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte("lt-eventsub-callback"))
+	return hex.EncodeToString(mac.Sum(nil))[:8]
+}
+
+// Why reconcileEventSub deleted a subscription, for its log line.
+const (
+	eventSubDropUnwanted = "unwanted"
+	// eventSubDropUndelivered is a status that is not delivering and is not
+	// a young handshake either.
+	eventSubDropUndelivered = "not delivering"
+	// eventSubDropStale is a subscription made with a different secret, or
+	// before the callback carried a fingerprint (eventSubKeyFingerprint).
+	eventSubDropStale = "made with another secret"
+)
+
 // reconcileEventSub resolves broadcaster ids, then creates missing
 // subscriptions and removes stale ones.
 //
-// Deletion is scoped by CALLBACK HOST, not merely by "we did not want this".
-// The subscription list is per client id, so a dev box or a twitch-cli session
-// sharing the credentials appears here too - deleting those would have the two
-// deployments tear down each other's subscriptions every reconcile pass, and
-// the resulting silence is exactly the failure this design exists to prevent.
+// Deletion is scoped by CALLBACK HOST AND PATH, not merely by "we did not want
+// this". The subscription list is per client id, so a dev box or a twitch-cli
+// session sharing the credentials appears here too - and so does a second
+// deployment under another path on the same host. Deleting those would have
+// the two deployments tear down each other's subscriptions every reconcile
+// pass, and the resulting silence is exactly the failure this design exists to
+// prevent.
+//
+// But Twitch allows ONE subscription per type and broadcaster per client id,
+// whatever its callback, so where another callback holds one our create is
+// refused with a 409 (errEventSubExists). Then the holder's fingerprint
+// decides (takeOverEventSub): made with our eventSubSecret, it is this
+// deployment under an address it no longer uses (publicBaseUrl changed), so it
+// is replaced at once; otherwise it belongs to someone else, is left alone,
+// and is reported as "elsewhere" - this deployment gets no notifications for
+// that broadcaster until it is gone. Two deployments watching the same channel
+// therefore need separate Twitch apps; sharing one, they need different
+// eventSubSecrets, or each would take the other's subscriptions over every
+// pass.
+//
+// Within our own, the callback's fingerprint decides whether a subscription was
+// made with the current eventSubSecret (eventSubCallbackStale).
 func (d *Detector) reconcileEventSub() {
 	ctx, cancel := d.pollCtx(30 * time.Second)
 	defer cancel()
@@ -507,7 +562,9 @@ func (d *Detector) reconcileEventSub() {
 	}
 
 	callback := d.twitchCallbackURL()
-	ourHost := callbackHost(callback)
+	owner := callbackOwner(callback)
+	fingerprint := eventSubKeyFingerprint(d.cfg.Twitch.EventSubSecret)
+	now := time.Now()
 
 	// What we want: online+offline for every resolved broadcaster.
 	want := map[string]bool{}
@@ -516,40 +573,92 @@ func (d *Detector) reconcileEventSub() {
 		want[EventSubTypeStreamOffline+"|"+id] = true
 	}
 
-	have := map[string]bool{}
+	// have is every wanted key a subscription covers, delivering or not yet;
+	// enabled and pending split it by whether Twitch is delivering on it yet.
+	// Only enabled is a subscription that works.
+	have, enabled, pending := map[string]bool{}, map[string]bool{}, map[string]bool{}
+	// ownCreated carries eventSubCreated forward, keeping only what is still
+	// listed so it cannot grow without bound.
+	ownCreated := map[string]bool{}
+	// foreign is, by wanted key, a subscription another callback holds: what
+	// a create for that key will collide with.
+	foreign := map[string]EventSubSubscription{}
+	stale := 0
 	for _, s := range subs {
-		if callbackHost(s.Transport.Callback) != ourHost {
-			continue // another deployment's subscription; never touch it
+		if owner == "" || callbackOwner(s.Transport.Callback) != owner {
+			// Another callback's subscription: never touched here.
+			if key := s.Type + "|" + s.Condition["broadcaster_user_id"]; want[key] {
+				foreign[key] = s
+			}
+			continue
 		}
 		key := s.Type + "|" + s.Condition["broadcaster_user_id"]
+		var drop string
 		switch {
+		case !want[key]:
+			drop = eventSubDropUnwanted
 		// ALLOWLIST, not a denylist. Twitch has many non-delivering statuses
 		// (verification failed, notification_failures_exceeded, user removed,
 		// authorization revoked, version removed), and treating anything not
 		// explicitly known-bad as healthy meant a webhook Cloudflare was
 		// blocking would be adopted as working and never repaired - the exact
 		// silent failure this whole design is supposed to make impossible.
-		case !want[key], s.Status != EventSubStatusEnabled && !pendingAndYoung(s, time.Now()):
-			// Stale or unusable and pointed at our host: safe to remove.
+		case s.Status != EventSubStatusEnabled && !pendingAndYoung(s, now):
+			drop = eventSubDropUndelivered
+		case d.eventSubCallbackStale(s, fingerprint):
+			drop = eventSubDropStale
+			stale++
+		}
+		if drop != "" {
+			// Unwanted, unusable or unverifiable, and pointed at our callback:
+			// safe to remove.
 			if err := d.twitch.DeleteEventSubSubscription(ctx, s.ID); err != nil {
 				slog.Warn("failed to delete stale eventsub subscription",
-					"func", "Detector.reconcileEventSub", "id", s.ID, "err", err)
+					"func", "Detector.reconcileEventSub", "id", s.ID, "reason", drop, "err", err)
 				continue
 			}
 			slog.Info("deleted stale eventsub subscription", "func", "Detector.reconcileEventSub",
-				"id", s.ID, "type", s.Type, "status", s.Status)
-		default:
-			have[key] = true
+				"id", s.ID, "type", s.Type, "status", s.Status, "reason", drop)
+			continue
+		}
+		have[key] = true
+		if s.Status == EventSubStatusEnabled {
+			enabled[key] = true
+		} else {
+			pending[key] = true
+		}
+		if d.eventSubCreated[s.ID] {
+			ownCreated[s.ID] = true
 		}
 	}
+	if stale > 0 {
+		slog.Warn("eventsub subscriptions were made with a different eventSubSecret; recreating them",
+			"func", "Detector.reconcileEventSub", "count", stale)
+	}
 
-	created, failed := 0, 0
+	created, failed, elsewhere := 0, 0, 0
 	for key := range want {
 		if have[key] {
 			continue
 		}
 		typ, broadcasterID, _ := strings.Cut(key, "|")
 		sub, err := d.twitch.CreateEventSubSubscription(ctx, typ, broadcasterID, callback, d.cfg.Twitch.EventSubSecret)
+		if errors.Is(err, errEventSubExists) {
+			holder, listed := foreign[key]
+			switch {
+			case !listed:
+				// Not in the list we just read: one made since, perhaps by
+				// another deployment. The next pass will see it.
+			case eventSubFingerprint(holder) == fingerprint:
+				sub, err = d.takeOverEventSub(ctx, holder, typ, broadcasterID, callback)
+			default:
+				elsewhere++
+				slog.Warn("another callback holds this eventsub subscription; Twitch allows one per type and broadcaster per app, so this deployment gets none",
+					"func", "Detector.reconcileEventSub", "type", typ, "broadcasterId", broadcasterID,
+					"id", holder.ID, "status", holder.Status, "heldBy", callbackOwner(holder.Transport.Callback))
+				continue
+			}
+		}
 		if err != nil {
 			failed++
 			slog.Error("failed to create eventsub subscription", "func", "Detector.reconcileEventSub",
@@ -557,8 +666,20 @@ func (d *Detector) reconcileEventSub() {
 			continue
 		}
 		created++
+		ownCreated[sub.ID] = true
+		// A webhook subscription starts out waiting for its verification
+		// handshake; it is only enabled once Twitch has heard back.
+		if sub.Status == EventSubStatusEnabled {
+			enabled[key] = true
+		} else {
+			pending[key] = true
+		}
 		slog.Info("created eventsub subscription", "func", "Detector.reconcileEventSub",
 			"id", sub.ID, "type", sub.Type, "status", sub.Status, "broadcasterId", broadcasterID)
+	}
+	d.eventSubCreated = ownCreated
+	for key := range enabled {
+		delete(pending, key) // a duplicate still pending does not make an enabled key pending
 	}
 
 	// Health for the RECONCILER, not for delivery. Recording success against
@@ -576,15 +697,48 @@ func (d *Detector) reconcileEventSub() {
 	// Twitch cannot deliver to the callback - most often something in front of
 	// the server challenging its Go-http-client user agent. Latched so it
 	// alerts once per outage rather than every reconcile.
-	missing := len(want) - len(have) - created
+	//
+	// Judged on what is ENABLED, never on what was merely recreated. When the
+	// callback is blocked, every pass deletes the subscription that failed
+	// its handshake and creates a fresh, pending one; counting those as
+	// present made every such pass look complete, so the gauge read enabled
+	// == wanted and the alert this exists for could never fire. A pass right
+	// after a recreation reads as short too, which is why it takes two.
+	notEnabled := len(want) - len(enabled)
 	metrics.LiveDetectEventSubSubs.WithLabelValues("wanted").Set(float64(len(want)))
-	metrics.LiveDetectEventSubSubs.WithLabelValues("enabled").Set(float64(len(have) + created))
-	d.noteEventSubGap(missing > 0 || failed > 0, missing, failed)
+	metrics.LiveDetectEventSubSubs.WithLabelValues("enabled").Set(float64(len(enabled)))
+	metrics.LiveDetectEventSubSubs.WithLabelValues("pending").Set(float64(len(pending)))
+	// elsewhere: wanted, but held by another callback under the same app.
+	metrics.LiveDetectEventSubSubs.WithLabelValues("elsewhere").Set(float64(elsewhere))
+	d.noteEventSubGap(notEnabled > 0 || failed > 0, notEnabled, failed, elsewhere)
 
 	if created > 0 {
 		slog.Info("eventsub reconciliation complete", "func", "Detector.reconcileEventSub",
-			"created", created, "failed", failed, "wanted", len(want))
+			"created", created, "failed", failed, "elsewhere", elsewhere, "wanted", len(want))
 	}
+}
+
+// eventSubFingerprint is the eventSubKeyFingerprint a subscription's callback
+// carries, or "" when it carries none.
+func eventSubFingerprint(s EventSubSubscription) string {
+	u, err := url.Parse(s.Transport.Callback)
+	if err != nil {
+		return ""
+	}
+	return u.Query().Get(eventSubCallbackKeyParam)
+}
+
+// takeOverEventSub replaces holder - a subscription made with our secret at an
+// address we no longer use - with one at callback, once: deleted, then the
+// create retried.
+func (d *Detector) takeOverEventSub(ctx context.Context, holder EventSubSubscription, typ, broadcasterID, callback string) (*EventSubSubscription, error) {
+	if err := d.twitch.DeleteEventSubSubscription(ctx, holder.ID); err != nil {
+		return nil, fmt.Errorf("delete the subscription at our old address %s: %w", callbackOwner(holder.Transport.Callback), err)
+	}
+	slog.Info("replacing an eventsub subscription made with our secret at another address",
+		"func", "Detector.reconcileEventSub", "id", holder.ID, "type", typ, "broadcasterId", broadcasterID,
+		"oldCallback", callbackOwner(holder.Transport.Callback))
+	return d.twitch.CreateEventSubSubscription(ctx, typ, broadcasterID, callback, d.cfg.Twitch.EventSubSecret)
 }
 
 // pendingAndYoung reports whether a subscription is legitimately mid-handshake
@@ -604,7 +758,10 @@ func pendingAndYoung(s EventSubSubscription, now time.Time) bool {
 }
 
 // noteEventSubGap latches an alert for subscriptions that will not come up.
-func (d *Detector) noteEventSubGap(bad bool, missing, failed int) {
+// notEnabled counts the wanted subscriptions not enabled, those that could not
+// be created included; failed counts the creates that failed, and elsewhere
+// the ones refused because another callback holds the subscription.
+func (d *Detector) noteEventSubGap(bad bool, notEnabled, failed, elsewhere int) {
 	d.mu.Lock()
 	h := d.legHealthLocked(MechanismTwitchEventSub)
 	var alert bool
@@ -622,9 +779,16 @@ func (d *Detector) noteEventSubGap(bad bool, missing, failed int) {
 
 	if alert {
 		slog.Error("twitch eventsub subscriptions are not reaching the enabled state",
-			"func", "Detector.noteEventSubGap", "missing", missing, "failed", failed)
-		d.alerts.NotifyLiveDetectDown(MechanismTwitchEventSub,
-			fmt.Errorf("%d subscription(s) are not enabled; Twitch cannot deliver to the callback (check for a bot challenge on Go-http-client)", missing+failed), 0)
+			"func", "Detector.noteEventSubGap", "notEnabled", notEnabled, "failed", failed, "elsewhere", elsewhere)
+		err := fmt.Errorf("%d subscription(s) are not enabled; Twitch cannot deliver to the callback (check for a bot challenge on Go-http-client)", notEnabled)
+		if elsewhere > 0 && elsewhere == notEnabled {
+			// Nothing is wrong with the callback: the subscriptions exist,
+			// pointed somewhere else.
+			err = fmt.Errorf("%d subscription(s) are held by another callback under the same Twitch app (see the log for where); Twitch allows one per type and broadcaster, so give each deployment its own app or eventSubSecret", elsewhere)
+		} else if elsewhere > 0 {
+			err = fmt.Errorf("%d subscription(s) are not enabled, %d of them held by another callback under the same Twitch app; for the rest, Twitch cannot deliver to the callback (check for a bot challenge on Go-http-client)", notEnabled, elsewhere)
+		}
+		d.alerts.NotifyLiveDetectDown(MechanismTwitchEventSub, err, 0)
 	}
 }
 
@@ -657,11 +821,31 @@ func (d *Detector) resolveTwitchUserIDs(ctx context.Context) error {
 	return nil
 }
 
-// callbackHost extracts the host of a callback URL for ownership comparison.
-func callbackHost(raw string) string {
+// callbackOwner reduces a callback URL to what decides whose subscription it
+// is: its host, case-folded, and its path. "" when it cannot be parsed. The
+// query is left out on purpose: it carries the key fingerprint, which says
+// how current one of our subscriptions is, not whose it is.
+func callbackOwner(raw string) string {
 	u, err := url.Parse(raw)
-	if err != nil {
+	if err != nil || u.Host == "" {
 		return ""
 	}
-	return strings.ToLower(u.Host)
+	return strings.ToLower(u.Host) + u.Path
+}
+
+// eventSubCallbackStale reports whether one of our subscriptions was made with
+// a different eventSubSecret than this process signs with: its callback's
+// fingerprint is not the current one. One with no fingerprint predates it and
+// is recreated once for the same reason - nothing says which secret it has.
+//
+// A subscription this process created itself is never stale, whatever its
+// listed callback says: it was made with this process's secret. That is
+// insurance. Were Twitch ever to store a callback without its query, every
+// subscription would read as stale and be torn down and recreated on every
+// pass; this way that happens at most once per start.
+func (d *Detector) eventSubCallbackStale(s EventSubSubscription, fingerprint string) bool {
+	if d.eventSubCreated[s.ID] {
+		return false
+	}
+	return eventSubFingerprint(s) != fingerprint
 }

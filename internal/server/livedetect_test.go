@@ -434,14 +434,31 @@ func webSubSig(t *testing.T, app *App, body []byte) string {
 	return "sha1=" + hex.EncodeToString(mac.Sum(nil))
 }
 
+// webSubCallbackQuery is the query our subscribe requests give the callback:
+// the token derived from the test secret, worked out here independently of the
+// detector so a change to the derivation shows up as a failing test.
+func webSubCallbackQuery() string {
+	return livedetect.WebSubCallbackTokenParam + "=" + livedetect.NewWebSubClient(testWebSubSecret).CallbackToken()
+}
+
+// webSubVerifyURL is a hub verification GET for the test channel's topic,
+// through the callback with the given query ("" for none) - the hub appends
+// its own parameters to whatever query the callback already has.
+func webSubVerifyURL(callbackQuery, challenge string) string {
+	sep := "?"
+	url := livedetect.YouTubeWebSubPath
+	if callbackQuery != "" {
+		url += "?" + callbackQuery
+		sep = "&"
+	}
+	return url + sep + "hub.mode=subscribe&hub.challenge=" + challenge + "&hub.lease_seconds=432000" +
+		"&hub.topic=" + strings.ReplaceAll(livedetect.YouTubeTopicURL(testYTChannelID), ":", "%3A")
+}
+
 func TestWebSubVerificationEchoesChallengeForKnownTopic(t *testing.T) {
 	_, mux := setupDetectApp(t)
 
-	url := livedetect.YouTubeWebSubPath +
-		"?hub.mode=subscribe&hub.challenge=chal-123&hub.lease_seconds=432000" +
-		"&hub.topic=" + strings.ReplaceAll(livedetect.YouTubeTopicURL(testYTChannelID), ":", "%3A")
-
-	req := httptest.NewRequest(http.MethodGet, url, nil)
+	req := httptest.NewRequest(http.MethodGet, webSubVerifyURL(webSubCallbackQuery(), "chal-123"), nil)
 	rr := httptest.NewRecorder()
 	mux.ServeHTTP(rr, req)
 
@@ -453,12 +470,107 @@ func TestWebSubVerificationEchoesChallengeForKnownTopic(t *testing.T) {
 	}
 }
 
+// A verified subscribe for (topic, callback) replaces that subscription's
+// secret and lease at the hub. Topics are public and the callback path is
+// fixed, so without the token anyone could subscribe our callback with a
+// secret of their own, have us confirm it, and leave every real push failing
+// its signature check. Only a handshake through the callback carrying our
+// token - which only our own subscribe requests name - may be confirmed.
+func TestWebSubVerificationRequiresOurCallbackToken(t *testing.T) {
+	_, mux := setupDetectApp(t)
+
+	for name, query := range map[string]string{
+		"no token (the callback of earlier versions, or a forger's)": "",
+		"another token (an earlier secret's, or a guess)":            livedetect.WebSubCallbackTokenParam + "=0123456789abcdef0123456789abcdef",
+		"a token derived from another secret":                        livedetect.WebSubCallbackTokenParam + "=" + livedetect.NewWebSubClient("attacker-secret").CallbackToken(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			rr := httptest.NewRecorder()
+			mux.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, webSubVerifyURL(query, "forged-chal"), nil))
+			if rr.Code == http.StatusOK {
+				t.Fatalf("status = 200; a handshake without our token must not be confirmed")
+			}
+			if strings.Contains(rr.Body.String(), "forged-chal") {
+				t.Fatal("the challenge must not be echoed without our token")
+			}
+		})
+	}
+}
+
+// Pushes are authenticated by their signature. A correctly signed push on the
+// token-less callback is the subscription made before tokens existed, and must
+// keep delivering until the hub lets it lapse; one on our token's callback is
+// the current subscription.
+func TestWebSubPushIsAcceptedWithOrWithoutOurToken(t *testing.T) {
+	for name, query := range map[string]string{
+		"legacy token-less callback": "",
+		"current callback":           webSubCallbackQuery(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			app, mux := setupDetectApp(t)
+			body := webSubBody("vid-tok", testYTChannelID, "2026-01-01T19:00:00+00:00")
+			target := livedetect.YouTubeWebSubPath
+			if query != "" {
+				target += "?" + query
+			}
+			req := httptest.NewRequest(http.MethodPost, target, strings.NewReader(string(body)))
+			req.Header.Set("X-Hub-Signature", webSubSig(t, app, body))
+			rr := httptest.NewRecorder()
+			mux.ServeHTTP(rr, req)
+			if rr.Code != http.StatusNoContent {
+				t.Fatalf("status = %d, want 204", rr.Code)
+			}
+			waitForWatchlist(t, app)
+		})
+	}
+}
+
+// A push to a callback carrying a token that is not ours now belongs to a
+// subscription made with an earlier webSubSecret. It is acknowledged - the hub
+// would otherwise retry it for the whole lease - and dropped without acting on
+// it, even when its signature happens to verify.
+func TestWebSubPushToAStaleCallbackIsDropped(t *testing.T) {
+	app, mux := setupDetectApp(t)
+	body := webSubBody("vid-stale", testYTChannelID, "2026-01-01T19:00:00+00:00")
+
+	req := httptest.NewRequest(http.MethodPost,
+		livedetect.YouTubeWebSubPath+"?"+livedetect.WebSubCallbackTokenParam+"=0123456789abcdef0123456789abcdef",
+		strings.NewReader(string(body)))
+	req.Header.Set("X-Hub-Signature", webSubSig(t, app, body))
+	rr := httptest.NewRecorder()
+	mux.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusNoContent {
+		t.Fatalf("status = %d, want 204 so the hub does not retry it", rr.Code)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if app.LiveDetect.Status().WatchlistSize != 0 {
+		t.Fatal("a push to a callback we no longer subscribe must not seed anything")
+	}
+}
+
+// waitForWatchlist waits for a push handled off the request path to seed the
+// watchlist.
+func waitForWatchlist(t *testing.T, app *App) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if app.LiveDetect.Status().WatchlistSize > 0 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("a verified push must seed the watchlist")
+}
+
 // Confirming an arbitrary topic would let anyone aim the hub's traffic here.
 func TestWebSubVerificationRefusesUnknownTopic(t *testing.T) {
 	_, mux := setupDetectApp(t)
 
+	// Through our own callback, so it is the topic that is refused.
 	req := httptest.NewRequest(http.MethodGet,
-		livedetect.YouTubeWebSubPath+"?hub.mode=subscribe&hub.challenge=x&hub.topic=https%3A%2F%2Fevil.test%2Ffeed", nil)
+		livedetect.YouTubeWebSubPath+"?"+webSubCallbackQuery()+
+			"&hub.mode=subscribe&hub.challenge=x&hub.topic=https%3A%2F%2Fevil.test%2Ffeed", nil)
 	rr := httptest.NewRecorder()
 	mux.ServeHTTP(rr, req)
 
@@ -604,8 +716,9 @@ func waitForDetection(tb testing.TB, app *App, platform, id string) *model.Detec
 func TestWebSubRefusesUnsubscribeVerification(t *testing.T) {
 	_, mux := setupDetectApp(t)
 
-	url := livedetect.YouTubeWebSubPath +
-		"?hub.mode=unsubscribe&hub.challenge=chal-999" +
+	// Through our own callback, token and all: it is the mode that is refused.
+	url := livedetect.YouTubeWebSubPath + "?" + webSubCallbackQuery() +
+		"&hub.mode=unsubscribe&hub.challenge=chal-999" +
 		"&hub.topic=" + strings.ReplaceAll(livedetect.YouTubeTopicURL(testYTChannelID), ":", "%3A")
 
 	rr := httptest.NewRecorder()

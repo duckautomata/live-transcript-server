@@ -20,7 +20,8 @@ credentials:
 # own notification events (public Discord announcements driven by live
 # detection); each account sees only its own events and webhooks. Passwords
 # are argon2id-hashed, sessions are bearer tokens stored hashed, and sign-in
-# is rate limited per address with a growing lockout per account.
+# is rate limited per address, with a growing lockout per username and
+# address and an account-wide budget for wrong passwords (see the README).
 accounts:
   # Refuse new sign-ups while leaving existing accounts working. The site
   # admin page can also close and reopen sign-ups at runtime; this switch
@@ -58,6 +59,20 @@ storage:
     bucket: ""
     publicUrl: ""
 
+# Bounds on the public clip and trim endpoints (POST /{name}/clip and
+# /{name}/trim). Both run ffmpeg on this server, competing with the worker's
+# media ingest for CPU and disk.
+clips:
+  # How many clip or trim jobs may run at once, across every channel. A
+  # request that finds them all busy waits up to 15 seconds for one, then gets
+  # a 503 with Retry-After. A job that runs past 100 seconds, that wait
+  # included, is stopped and answered with a 500 marked X-Clip-Error: timeout
+  # (not a 504, which Cloudflare would replace with its own page, without the
+  # CORS headers the site needs to read it). Each address is also limited
+  # to 10 clips and 30 trims a minute (429). 0 or omitted uses the default of
+  # 2; on a single-core box, 1 keeps clipping from ever taking the whole CPU.
+  maxConcurrent: 2
+
 channels:
   # List of keys the server will work with. The names admin, auth, status,
   # events, livedetect, metrics, health and version are reserved for the
@@ -65,6 +80,12 @@ channels:
   # numPastStreams is the number of past streams to keep.
   # If numPastStreams is 0, it will keep only the current stream.
   # Note: if using R2, numPastStreams is ignored and the bucket's lifecycle policy is used instead.
+  #   When a stream starts, the server writes a small marker object under
+  #   {channel}/{stream}/raw/, so the lifecycle rule must cover raw/ (a
+  #   bucket-wide age rule does). Every 4 hours, and in the background when a
+  #   new stream starts, a stream with nothing left under raw/ is removed from
+  #   the database with its transcript - never one younger than 24 hours, nor
+  #   a mediaType "none" stream younger than 7 days.
   # adminKey gates the per-channel admin UI (/{name}/ui) and admin endpoints
   # (/{name}/admin/*). Leave empty to disable admin operations for the channel.
   # membersName is for the admin page membership key management. omit/empty -> no members
@@ -185,6 +206,19 @@ liveDetect:
   # over the raw body instead:
   #   POST     /livedetect/twitch/eventsub
   #   GET,POST /livedetect/youtube/websub
+  # The callbacks registered with Twitch and the hub add a query string
+  # (?v=... and ?token=...), derived from the two secrets below; an edge rule
+  # that matches these paths must let a query through.
+  #
+  # Each deployment owns the EventSub subscriptions whose callback has its
+  # host AND path, and never deletes another's. But Twitch allows ONE
+  # subscription per event type and broadcaster per Twitch app, so where two
+  # deployments sharing an app watch the same channel, only the first gets
+  # notifications; the other reports them held "elsewhere" (log, metric and
+  # alert). Give each deployment its own Twitch app. A subscription made with
+  # this deployment's eventSubSecret at another address (publicBaseUrl
+  # changed) is recognised and moved, so two deployments sharing an app must
+  # at least use different eventSubSecrets, or each takes the other's over.
   #
   # Behind Cloudflare, check that Twitch's sender is not being challenged:
   # its user agent is Go-http-client/1.1 and Browser Integrity Check is on by
@@ -208,7 +242,9 @@ liveDetect:
     eventSub: false
     # Signs EventSub callbacks. Twitch requires 10-100 ASCII characters and
     # never returns it on a read, so CHANGING IT invalidates every existing
-    # subscription and forces them all to be recreated.
+    # subscription. The callback URL carries a short fingerprint of it
+    # (?v=...), which is how the server recognises those and recreates them,
+    # about ten seconds after it starts.
     #   openssl rand -hex 32
     eventSubSecret: ""
 
@@ -232,7 +268,11 @@ liveDetect:
     # stream or premiere going live into a seconds-latency detection instead of
     # one gated on the next discovery pass.
     webSub: false
-    # Base secret for per-topic HMAC keys.
+    # Base secret for per-topic HMAC keys, and for the token in the callback
+    # URL (?token=...) that only this server's own subscribe requests carry -
+    # the hub's verification handshake is refused without it. Changing it moves
+    # the callback: the renewal at startup subscribes the new one, and the old
+    # subscription lapses with its lease, its pushes dropped meanwhile.
     #   openssl rand -hex 32
     webSubSecret: ""
 
@@ -243,7 +283,11 @@ liveDetect:
     # stream with a waiting room is already on the watchlist and is caught
     # within seconds by the state poller. The operator feed's late-detection
     # ping allows for it: it fires past ten minutes, or past one interval plus
-    # five minutes when that is longer.
+    # five minutes when that is longer. For 30 minutes after one of its YouTube
+    # broadcasts ends, a channel's playlists are also read every 30 seconds in
+    # between, to catch a restart's new video id - that channel's alone, about
+    # 50 units a stream end (twice that with a members-only playlist), which
+    # the startup quota projection leaves out.
     discoverySeconds: 120
 
     # Daily quota ceiling, under the API's 10,000/day project allocation, leaving

@@ -5,6 +5,8 @@ import (
 	"log/slog"
 	"time"
 
+	"live-transcript-server/internal/metrics"
+	"live-transcript-server/internal/model"
 	"live-transcript-server/internal/storage"
 )
 
@@ -98,6 +100,37 @@ func (app *App) databaseCleanup() {
 	}
 }
 
+const (
+	// remotePruneMinAge is how old a stream must be before an empty raw/
+	// prefix is taken to mean the bucket's lifecycle rule aged it out. A
+	// younger stream may simply not have uploaded anything yet, or its marker
+	// write may have failed.
+	remotePruneMinAge = 24 * time.Hour
+
+	// remotePruneNoneMinAge is the floor for mediaType "none" streams, which
+	// store no media. Streams started since the retention marker was added
+	// have a marker under raw/ and follow the lifecycle rule like any other
+	// stream; this floor keeps the ones started before it (which have no
+	// marker, so always look aged out) for the R2 lifecycle window.
+	remotePruneNoneMinAge = 7 * 24 * time.Hour
+)
+
+// remotePruneCandidate reports whether a stream is old enough for the R2
+// reconcile to probe its raw/ prefix and, finding it empty, delete it. It is
+// the single rule shared by the periodic sweep and the reconcile that runs
+// when a new stream starts, so the two can never disagree about which streams
+// are safe to drop.
+func remotePruneCandidate(stream model.Stream, now time.Time) bool {
+	age := now.Sub(time.UnixMicro(stream.ActivatedTime))
+	if age < remotePruneMinAge {
+		return false
+	}
+	if stream.MediaType == "none" && age < remotePruneNoneMinAge {
+		return false
+	}
+	return true
+}
+
 // pruneExpiredStreams checks R2 storage for missing streams and removes them
 // from the database.
 func (app *App) pruneExpiredStreams() {
@@ -105,57 +138,76 @@ func (app *App) pruneExpiredStreams() {
 	ctx := context.Background()
 
 	for _, cs := range app.Channels {
-		streams, err := app.Store.GetAllStreams(ctx, cs.Key)
+		app.pruneRemoteChannel(ctx, cs, "")
+	}
+}
+
+// pruneRemoteChannel deletes from the database every stream of the channel
+// that remotePruneCandidate allows and whose raw/ prefix is empty in object
+// storage, then rebroadcasts the past-stream list if anything went. keepID
+// names a stream to leave alone regardless (the one just activated), or is
+// empty.
+func (app *App) pruneRemoteChannel(ctx context.Context, cs *ChannelState, keepID string) {
+	streams, err := app.Store.GetAllStreams(ctx, cs.Key)
+	if err != nil {
+		slog.Error("failed to get streams for pruning", "key", cs.Key, "func", "pruneRemoteChannel", "err", err)
+		return
+	}
+
+	now := time.Now()
+	updatesMade := false
+	// The first (most recent) stream is included because it's possible the
+	// active stream itself was deleted in R2: this happens when no new
+	// streams have started and all media has aged out.
+	for _, stream := range streams {
+		if stream.StreamID == keepID || !remotePruneCandidate(stream, now) {
+			continue
+		}
+
+		// Probe raw/ because it is written from the moment the stream starts
+		// (the retention marker, then every chunk). A clip created days later
+		// would keep the clips/ folder alive and delay pruning if we probed
+		// the stream root instead.
+		exists, err := app.Storage.StreamExists(ctx, storage.RawPrefix(cs.Key, stream.StreamID))
 		if err != nil {
-			slog.Error("failed to get streams for pruning", "key", cs.Key, "err", err)
+			slog.Error("Pruning: check failed", "key", cs.Key, "func", "pruneRemoteChannel", "streamID", stream.StreamID, "err", err)
 			continue
 		}
-		if len(streams) < 1 {
-			continue
-		}
-
-		updatesMade := false
-		// The first (most recent) stream is included because it's possible the
-		// active stream itself was deleted in R2: this happens when no new
-		// streams have started and all media has aged out.
-		for i := range streams {
-			stream := streams[i]
-
-			// We don't store media for "none" media types, so StreamExists
-			// would always report them missing. Give them a flat 7-day TTL
-			// instead, matching the R2 lifecycle window.
-			if stream.MediaType == "none" {
-				if time.Since(time.UnixMicro(stream.ActivatedTime)) < 7*24*time.Hour {
-					continue
-				}
-			}
-
-			// Skip streams younger than 24 hours.
-			if time.Since(time.UnixMicro(stream.ActivatedTime)) < 24*time.Hour {
+		if !exists {
+			slog.Info("Pruning: stream missing in R2, deleting from db", "key", cs.Key, "func", "pruneRemoteChannel", "streamID", stream.StreamID)
+			if err := app.deletePrunedStream(ctx, cs, stream.StreamID); err != nil {
+				slog.Error("Pruning: failed to delete stream", "key", cs.Key, "func", "pruneRemoteChannel", "streamID", stream.StreamID, "err", err)
 				continue
 			}
-
-			// Probe /raw because it is created at the time of the stream. A
-			// clip created days later would keep the clips/ folder alive and
-			// delay pruning if we probed the stream root instead.
-			exists, err := app.Storage.StreamExists(ctx, storage.RawPrefix(cs.Key, stream.StreamID))
-			if err != nil {
-				slog.Error("Pruning: check failed", "key", cs.Key, "streamID", stream.StreamID, "err", err)
-				continue
-			}
-			if !exists {
-				slog.Info("Pruning: stream missing in R2, deleting from db", "key", cs.Key, "streamID", stream.StreamID)
-				if err := app.Store.DeleteStreamCascade(ctx, cs.Key, stream.StreamID); err != nil {
-					slog.Error("Pruning: failed to delete stream", "key", cs.Key, "streamID", stream.StreamID, "err", err)
-					continue
-				}
-				updatesMade = true
-			}
-		}
-
-		if updatesMade {
-			// Broadcast the refreshed list of past streams.
-			app.broadcastPastStreams(ctx, cs)
+			updatesMade = true
 		}
 	}
+
+	if updatesMade {
+		app.announcePrunedStreams(ctx, cs)
+	}
+}
+
+// deletePrunedStream deletes a stream the reconcile found aged out, in feed
+// order (see channelFeed): it may be the stream new viewers are synced to.
+// Only the delete holds the lock - never the bucket probe before it.
+func (app *App) deletePrunedStream(ctx context.Context, cs *ChannelState, streamID string) error {
+	cs.lockFeed()
+	defer cs.unlockFeed()
+	if err := app.Store.DeleteStreamCascade(ctx, cs.Key, streamID); err != nil {
+		return err
+	}
+	// The reconcile does not skip a live stream (one left live by a worker
+	// that never deactivated it ages out like any other), so its gauge has
+	// to go with its row.
+	metrics.ClearActiveStream(cs.Key, streamID)
+	return nil
+}
+
+// announcePrunedStreams broadcasts the past-stream list the reconcile left, in
+// feed order.
+func (app *App) announcePrunedStreams(ctx context.Context, cs *ChannelState) {
+	cs.lockFeed()
+	defer cs.unlockFeed()
+	app.broadcastPastStreams(ctx, cs)
 }
