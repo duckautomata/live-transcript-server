@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -3362,6 +3363,132 @@ func TestPreviewPayloadCarriesTheGame(t *testing.T) {
 	for _, tr := range []Trigger{TriggerLive, TriggerScheduled, TriggerUpload, TriggerShort} {
 		if got := SamplePayload(tr, ch, notifNow).Game; got != "" {
 			t.Errorf("%s sample game = %q; the stand-in is a YouTube video", tr, got)
+		}
+	}
+}
+
+// A field may use {description} at most MaxDescriptionUses times, bare or
+// with a line count; a typo form is not a use. Each field is counted on its
+// own and every one over the bound is named.
+func TestNormalizeBoundsDescriptionUses(t *testing.T) {
+	ev := notifValidEvent()
+	ev.Content = "{description:1} {description} {description:3} {description:0}"
+	ev.Embed.Description = "**{title}**\n{description}\n{description:2}\n{description}"
+	if err := Normalize(&ev); err != nil {
+		t.Fatalf("%d uses per field must be valid: %v", MaxDescriptionUses, err)
+	}
+
+	over := strings.Repeat("{description:1}\n", MaxDescriptionUses+1)
+	ev = notifValidEvent()
+	ev.Content = over
+	ev.Embed.Title = strings.Repeat("{description:1}", MaxDescriptionUses+1)
+	ev.Embed.Description = over
+	ev.Embed.Footer = over
+	ve := notifValidationError(t, Normalize(&ev))
+	for _, field := range []string{"message", "embed title", "embed description", "embed footer"} {
+		want := fmt.Sprintf("%s can use {description} at most %d times", field, MaxDescriptionUses)
+		if !slices.Contains(ve.Problems, want) {
+			t.Errorf("problems %q do not include %q", ve.Problems, want)
+		}
+	}
+}
+
+// A rule stored before the bound, or a draft previewed without being valid,
+// still renders: its first MaxDescriptionUses uses in each field expand and
+// the rest come up blank, taking their emphasis and their line with them.
+func TestRenderExpandsOnlyTheFirstDescriptionUses(t *testing.T) {
+	ev := notifEvent(1, "legacy", []Trigger{TriggerLive}, notifWebhookURL(notifWebhookA))
+	ev.Content = "A {description:1}\nB {description:1}\nC {description:1}\n**{description:1}**\nD"
+	ev.Embed.Title = "{description:1}"
+	ev.Embed.Description = strings.Repeat("{description}|", MaxDescriptionUses+2)
+	ev.Embed.Footer = ""
+	p := notifLivePayload()
+	p.Description = "first line\nsecond line"
+	msg := Render(ev, RenderContext{Payload: p, Channel: notifChannel()})
+
+	if want := "A first line\nB first line\nC first line\nD"; msg.Content != want {
+		t.Errorf("content = %q, want %q", msg.Content, want)
+	}
+	// Every field counts its own uses: the title is not crowded out by the
+	// message's three.
+	if msg.Embed["title"] != "first line" {
+		t.Errorf("title = %q, want the first line", msg.Embed["title"])
+	}
+	whole := "first line\nsecond line|"
+	if want := strings.Repeat(whole, MaxDescriptionUses) + "||"; msg.Embed["description"] != want {
+		t.Errorf("embed description = %q, want %q", msg.Embed["description"], want)
+	}
+	if got := Expand(strings.Repeat("[{description:1}]", MaxDescriptionUses+1), map[string]string{descriptionKey: "x"}); got != strings.Repeat("[x]", MaxDescriptionUses)+"[]" {
+		t.Errorf("Expand = %q, want only the first %d uses filled", got, MaxDescriptionUses)
+	}
+}
+
+// The worst draft the request bounds allow - every text field filled to its
+// limit with {description}, against a near-maximal description - used to cost
+// about 190 MB and 100 ms per render, which made one account's previews
+// enough to pin a small server. It must now cost about what a real rule does.
+func TestRenderCostOfTheWorstTemplateIsBounded(t *testing.T) {
+	fill := func(limit int) string { return strings.Repeat("{description}", limit/len("{description}")) }
+	ev := notifEvent(1, "worst", []Trigger{TriggerLive}, notifWebhookURL(notifWebhookA))
+	ev.Content = fill(MaxContentLength)
+	ev.Embed.Title = fill(MaxEmbedTitle)
+	ev.Embed.Description = fill(MaxEmbedDescription)
+	ev.Embed.Footer = fill(MaxEmbedFooter)
+	p := notifLivePayload()
+	p.Description = strings.Repeat("lorem ipsum dolor sit amet https://example.com/x ", 100)[:4900]
+	rc := RenderContext{Payload: p, Channel: notifChannel()}
+
+	const renders = 5
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	var msg Message
+	for i := 0; i < renders; i++ {
+		msg = Render(ev, rc)
+	}
+	runtime.ReadMemStats(&after)
+	if perRender := (after.TotalAlloc - before.TotalAlloc) / renders; perRender > 16<<20 {
+		t.Errorf("one render allocated %d MB, want a few at most", perRender>>20)
+	}
+	if n := utf8.RuneCountInString(msg.Content); n == 0 || n > MaxContentLength {
+		t.Errorf("content is %d runes", n)
+	}
+	if d, _ := msg.Embed["description"].(string); utf8.RuneCountInString(d) > MaxEmbedDescription {
+		t.Errorf("embed description is %d runes, over the limit", utf8.RuneCountInString(d))
+	}
+}
+
+// A fit stops building a field once what it has kept is over the limit. What
+// it returns then must be as good as the whole for the two things the fit
+// does with it - see that it overflows, and cut it at the limit - including
+// when the rest of the field is blank lines and spaces that trimming would
+// have taken away.
+func TestExpandLinesStopsEarlyWithoutChangingTheFit(t *testing.T) {
+	values := map[string]string{"{title}": "Title", "{url}": "https://x.example/a", descriptionKey: strings.Repeat("word ", 60)}
+	templates := []string{
+		"{description}\n{description}\n{description}\n\n  \n\t",
+		"  \n\n{title}\n{description}\n\nfooter text {url}\n   ",
+		"line one\nline two\n{description:1}\n\n\n{title}",
+		"{title} {title} {title}\n{title}\n{title}\n",
+		"   \n   \n   ",
+	}
+	for _, tmpl := range templates {
+		for _, limit := range []int{1, 5, 12, 40, 299, 300, 301, 650, 2000} {
+			whole := expander{values: values, descCap: noCap}
+			full := strings.TrimSpace(whole.expandLines(tmpl))
+			early := expander{values: values, descCap: noCap, limit: limit}
+			got := strings.TrimSpace(early.expandLines(tmpl))
+			if utf8.RuneCountInString(full) <= limit {
+				if got != full {
+					t.Errorf("%q limit %d: a field that fits came back %q, want %q", tmpl, limit, got, full)
+				}
+				continue
+			}
+			if utf8.RuneCountInString(got) <= limit {
+				t.Errorf("%q limit %d: the early stop fits (%d runes) where the whole does not", tmpl, limit, utf8.RuneCountInString(got))
+			}
+			if truncate(got, limit) != truncate(full, limit) {
+				t.Errorf("%q limit %d: cut at the limit the early stop reads %q, the whole %q", tmpl, limit, truncate(got, limit), truncate(full, limit))
+			}
 		}
 	}
 }

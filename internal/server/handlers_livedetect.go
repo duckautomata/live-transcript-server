@@ -200,9 +200,11 @@ func (app *App) youtubeWebSubHandler(w http.ResponseWriter, r *http.Request) {
 
 // webSubVerify answers the hub's subscription challenge.
 //
-// The challenge must be echoed verbatim as text/plain with a 2xx. Only topics
-// we actually subscribed to are confirmed: confirming an arbitrary topic would
-// let anyone point the hub's traffic at this endpoint.
+// The challenge must be echoed verbatim as text/plain with a 2xx. Only
+// subscriptions this server asked for are confirmed: the request must come
+// through the callback URL carrying our token, and name a topic we subscribe
+// to. Confirming an arbitrary topic would let anyone point the hub's traffic at
+// this endpoint.
 func (app *App) webSubVerify(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	mode := q.Get("hub.mode")
@@ -219,6 +221,20 @@ func (app *App) webSubVerify(w http.ResponseWriter, r *http.Request) {
 		metrics.LiveDetectWebhooks.WithLabelValues("websub", "bad-mode").Inc()
 		slog.Warn("refusing a websub verification we did not request",
 			"func", "webSubVerify", "mode", mode, "topic", topic)
+		http.Error(w, "Not found", http.StatusNotFound)
+		return
+	}
+	// A forged SUBSCRIBE does the same damage: a verified re-subscribe
+	// replaces the subscription's secret and lease, after which every real
+	// push fails its signature check. Only our own subscribe requests name the
+	// callback with our token in it (livedetect.WebSubClient.CallbackToken),
+	// so a handshake without it is someone else's - the token-less callback of
+	// earlier versions included, which this server no longer subscribes. The
+	// token itself is never logged.
+	if check := app.LiveDetect.CheckWebSubCallbackToken(q.Get(livedetect.WebSubCallbackTokenParam)); check != livedetect.WebSubTokenValid {
+		metrics.LiveDetectWebhooks.WithLabelValues("websub", "bad-token").Inc()
+		slog.Warn("refusing a websub verification that did not come through our callback token",
+			"func", "webSubVerify", "topic", topic, "tokenPresent", check == livedetect.WebSubTokenInvalid)
 		http.Error(w, "Not found", http.StatusNotFound)
 		return
 	}
@@ -246,7 +262,24 @@ func (app *App) webSubVerify(w http.ResponseWriter, r *http.Request) {
 }
 
 // webSubNotify handles a feed push.
+//
+// Pushes are authenticated by their signature, not by the callback token, so a
+// push with no token - the subscription made before tokens existed - is checked
+// like any other and keeps delivering until the hub lets it lapse. A push
+// carrying a token that is not ours now is addressed to a subscription made
+// with an earlier webSubSecret, which the token is derived from: its signature
+// cannot verify, and it too lapses with its lease. It is acknowledged and
+// dropped quietly, because an ERROR line per push for days after every secret
+// change would teach the operator to ignore the one below.
 func (app *App) webSubNotify(w http.ResponseWriter, r *http.Request) {
+	if app.LiveDetect.CheckWebSubCallbackToken(r.URL.Query().Get(livedetect.WebSubCallbackTokenParam)) == livedetect.WebSubTokenInvalid {
+		metrics.LiveDetectWebhooks.WithLabelValues("websub", "stale-callback").Inc()
+		slog.Info("dropping a websub push to a callback this server no longer subscribes",
+			"func", "webSubNotify")
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxWebhookBody))
 	if err != nil {
 		metrics.LiveDetectWebhooks.WithLabelValues("websub", "malformed").Inc()
@@ -461,10 +494,8 @@ func (app *App) writeManualDetectError(w http.ResponseWriter, r *http.Request, c
 	}
 	if status >= 500 {
 		slog.Error("admin live detection request failed", attrs...)
-		metrics.Http500Errors.Inc()
 	} else {
 		slog.Warn("admin live detection request refused", attrs...)
-		metrics.Http400Errors.Inc()
 	}
 
 	body := manualDetectError{Error: err.Error()}

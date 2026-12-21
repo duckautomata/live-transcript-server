@@ -52,12 +52,15 @@ func (d *Detector) probeCallbacksOnce() {
 		name string
 		url  string
 	}
+	// The bases, without the key fingerprint and the token the real callbacks
+	// carry: the query changes nothing about who answers, and a blocked probe
+	// logs its URL.
 	var targets []target
 	if d.EventSubEnabled() {
-		targets = append(targets, target{name: "twitch-eventsub", url: d.twitchCallbackURL()})
+		targets = append(targets, target{name: "twitch-eventsub", url: d.twitchCallbackBase()})
 	}
 	if d.WebSubEnabled() {
-		targets = append(targets, target{name: "youtube-websub", url: d.webSubCallbackURL()})
+		targets = append(targets, target{name: "youtube-websub", url: d.webSubCallbackBase()})
 	}
 	if len(targets) == 0 {
 		return

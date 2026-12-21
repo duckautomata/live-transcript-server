@@ -201,3 +201,27 @@ func TestMergeRawAudioCanceledContext(t *testing.T) {
 		t.Errorf("orphaned merged file left behind at %s (stat err: %v)", mergedPath, statErr)
 	}
 }
+
+// A caller that gives up must be able to tell that from an ffmpeg failure, so
+// every Processor method stops with an error wrapping the context's. This
+// holds whether or not ffmpeg is installed: a canceled context wins either way.
+func TestFFmpegStopsWithContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	dir := t.TempDir()
+	in := filepath.Join(dir, "in.raw")
+	out := filepath.Join(dir, "out.m4a")
+	var p Processor = FFmpeg{}
+	calls := map[string]error{
+		"Convert":      p.Convert(ctx, in, out),
+		"Remux":        p.Remux(ctx, in, out),
+		"Trim":         p.Trim(ctx, in, out, 0, 1),
+		"ExtractFrame": p.ExtractFrame(ctx, in, out, 480),
+	}
+	for name, err := range calls {
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("%s with a canceled context = %v, want an error wrapping context.Canceled", name, err)
+		}
+	}
+}

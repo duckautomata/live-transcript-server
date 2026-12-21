@@ -19,9 +19,9 @@ const mergeConcurrency = 32
 // Chunks are downloaded in parallel into a temp directory but appended in
 // fileIDs order and deleted as soon as they are appended, so the scratch space
 // a merge needs stays bounded by mergeConcurrency chunks no matter how many
-// files it is given - a full-stream merge would otherwise materialize every
-// chunk of the stream at once. Returns the path to the merged file (which
-// lives in tempDir; the caller owns its cleanup).
+// files it is given, rather than materializing every chunk at once. Returns
+// the path to the merged file (which lives in tempDir; the caller owns its
+// cleanup).
 func MergeRawAudio(ctx context.Context, st storage.Storage, tempDir, channelKey, streamID string, fileIDs []string, outputName string) (string, error) {
 	if len(fileIDs) == 0 {
 		return "", fmt.Errorf("no files to merge")

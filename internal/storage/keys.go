@@ -28,20 +28,6 @@ func ClipKey(channel, stream, id, ext string) string {
 	return fmt.Sprintf("%s/%s/clips/%s%s", channel, stream, id, ext)
 }
 
-// VodKey returns the key for a stream's full-VOD render. ext includes the
-// leading dot (e.g. ".mp4"). Like clips, the file carries a random ID so that
-// knowing the channel and stream is not enough to guess the URL of a render
-// nobody published; the server finds it by listing VodPrefix.
-func VodKey(channel, stream, id, ext string) string {
-	return fmt.Sprintf("%s/%s/vod/%s%s", channel, stream, id, ext)
-}
-
-// VodPrefix returns the object-listing prefix covering a stream's VOD render.
-// See StreamPrefix for why the trailing slash is required.
-func VodPrefix(channel, stream string) string {
-	return fmt.Sprintf("%s/%s/vod/", channel, stream)
-}
-
 // StreamPrefix returns the object-listing prefix covering everything under a
 // stream. The trailing slash matters: without it, prefix "chan/123" also
 // matches sibling streams like "chan/1234" (prefix aliasing), so existence
@@ -54,4 +40,17 @@ func StreamPrefix(channel, stream string) string {
 // chunks. See StreamPrefix for why the trailing slash is required.
 func RawPrefix(channel, stream string) string {
 	return fmt.Sprintf("%s/%s/raw/", channel, stream)
+}
+
+// RetentionMarkerKey returns the key of the small object written under a
+// stream's RawPrefix when the stream starts on object storage. The server
+// reconciles its database with the bucket by probing RawPrefix: a stream with
+// nothing left there has been aged out by the bucket's lifecycle rule. A
+// stream that stores no media (mediaType "none") would otherwise always look
+// aged out, so the marker gives every stream an object under RawPrefix that
+// the lifecycle rule expires on the same clock as the media. Nothing reads its
+// contents, and it never collides with a chunk, whose names are random IDs
+// ending in ".raw".
+func RetentionMarkerKey(channel, stream string) string {
+	return fmt.Sprintf("%s/%s/raw/_retention-marker.txt", channel, stream)
 }

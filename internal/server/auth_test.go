@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -659,5 +660,213 @@ func TestClientIPTrust(t *testing.T) {
 	probe.RemoteAddr = "203.0.113.200:1"
 	if got := app.clientIP(probe); got != "198.51.100.8" {
 		t.Errorf("a forwarded address from a trusted single-address proxy keyed as %q", got)
+	}
+}
+
+// Wrong passwords against one account from many addresses share one budget.
+// Spread over fresh addresses, no per-address lockout ever triggers; past the
+// budget a sign-in from somewhere new waits (one interval, not an escalating
+// lock), while the addresses the account is known to use get straight
+// through. An unknown username is held back exactly the same way, and the
+// operator's unlock refills the budget.
+func TestAuthAccountWideBudget(t *testing.T) {
+	_, mux := siteApp(t, "doki")
+	// Signing up leaves a session from the socket peer's address.
+	notifSignUp(t, mux, "doki", "swordfish-tacos")
+	// A member signs in from home and signs out again: no session holds that
+	// address any more, but the right password from it is remembered.
+	home := loginFrom(t, mux, "doki", "swordfish-tacos", "203.0.113.5")
+	if home.Code != http.StatusOK {
+		t.Fatalf("sign-in from home: status=%d body=%s", home.Code, home.Body.String())
+	}
+	var sess SessionResponse
+	authDecode(t, home, &sess)
+	if rec := userReq(t, mux, http.MethodPost, "/auth/logout", sess.Token, nil); rec.Code != http.StatusNoContent {
+		t.Fatalf("sign out: status=%d", rec.Code)
+	}
+
+	for i := 0; i < auth.AccountFreeFailures; i++ {
+		if rec := loginFrom(t, mux, "doki", "guess", fmt.Sprintf("198.51.100.%d", i+1)); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("guess %d: status=%d want 401", i+1, rec.Code)
+		}
+	}
+	rec := loginFrom(t, mux, "doki", "swordfish-tacos", "198.51.100.200")
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("a new address past the budget: status=%d body=%s, want 429", rec.Code, rec.Body.String())
+	}
+	limit := int(auth.AccountFailureInterval / time.Second)
+	if ra, err := strconv.Atoi(rec.Header().Get("Retry-After")); err != nil || ra < 1 || ra > limit {
+		t.Errorf("Retry-After = %q, want at most one interval (%ds)", rec.Header().Get("Retry-After"), limit)
+	}
+	if !strings.Contains(authError(t, rec), "This account has had too many failed sign-in attempts") {
+		t.Errorf("throttled body = %s", rec.Body.String())
+	}
+
+	// Known addresses get through: home, remembered from its sign-in...
+	if rec := loginFrom(t, mux, "doki", "swordfish-tacos", "203.0.113.5"); rec.Code != http.StatusOK {
+		t.Errorf("sign-in from home during the attack: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	// ...and the address a session of the account signed in from, which the
+	// sessions table vouches for even though this address never signed in.
+	if rec := loginFrom(t, mux, "doki", "swordfish-tacos", ""); rec.Code != http.StatusOK {
+		t.Errorf("sign-in from the address holding a session: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// An unknown username: the same 401s, then the same 429.
+	for i := 0; i < auth.AccountFreeFailures; i++ {
+		if rec := loginFrom(t, mux, "nobody-here", "guess", fmt.Sprintf("198.51.100.%d", 100+i)); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("unknown user guess %d: status=%d want 401", i+1, rec.Code)
+		}
+	}
+	unknown := loginFrom(t, mux, "nobody-here", "guess", "198.51.100.201")
+	if unknown.Code != http.StatusTooManyRequests || unknown.Body.String() != rec.Body.String() {
+		t.Errorf("unknown username past the budget = %d %s, want the same 429 as a real one (%s)", unknown.Code, unknown.Body.String(), rec.Body.String())
+	}
+
+	// The operator's unlock refills the budget, which counts as one lock on
+	// top of each guessing address's failures.
+	id := siteAccounts(t, mux)["doki"].ID
+	unlock := siteReq(t, mux, http.MethodDelete, fmt.Sprintf("/admin/accounts/%d/lockouts", id), nil)
+	if unlock.Code != http.StatusOK || !strings.Contains(unlock.Body.String(), fmt.Sprintf(`"cleared":%d`, auth.AccountFreeFailures+1)) {
+		t.Errorf("unlock: status=%d body=%s", unlock.Code, unlock.Body.String())
+	}
+	if rec := loginFrom(t, mux, "doki", "swordfish-tacos", "198.51.100.202"); rec.Code != http.StatusOK {
+		t.Errorf("a new address after the unlock: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+// The password checks behind a session (change password, delete account) are
+// not held to the account-wide budget, which a stranger can keep spent from
+// outside: a member whose address changed since signing in must still be able
+// to change the password during that very attack. A stolen session is no free
+// oracle either: past sessionPasswordFailures wrong passwords, from however
+// many addresses, the session is ended.
+func TestAuthSessionPasswordChecks(t *testing.T) {
+	_, mux := setupTestApp(t, []string{"doki"})
+	changeFrom := func(tok, addr, current string) *httptest.ResponseRecorder {
+		body, _ := json.Marshal(map[string]string{"currentPassword": current, "newPassword": "brand-new-passphrase"})
+		req := httptest.NewRequest(http.MethodPost, "/auth/password", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+tok)
+		if addr != "" {
+			req.Header.Set("X-Forwarded-For", addr)
+		}
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// A stolen session guessing from fresh addresses, so no address lockout
+	// ever triggers.
+	tok := notifSignUp(t, mux, "doki", "swordfish-tacos")
+	for i := 1; i < sessionPasswordFailures; i++ {
+		if rec := changeFrom(tok, fmt.Sprintf("198.51.100.%d", i), "guess"); rec.Code != http.StatusForbidden {
+			t.Fatalf("wrong current password %d: status=%d want 403", i, rec.Code)
+		}
+	}
+	rec := changeFrom(tok, "198.51.100.99", "guess")
+	if rec.Code != http.StatusUnauthorized || !strings.Contains(authError(t, rec), "signed out") {
+		t.Fatalf("wrong password %d: status=%d body=%s, want the session ended", sessionPasswordFailures, rec.Code, rec.Body.String())
+	}
+	if rec := userReq(t, mux, http.MethodGet, "/auth/me", tok, nil); rec.Code != http.StatusUnauthorized {
+		t.Errorf("the session still works after too many wrong passwords: status=%d", rec.Code)
+	}
+
+	// A member signed in at home; a stranger then spends the account budget
+	// from elsewhere; the member, now on another network, changes the password.
+	home := loginFrom(t, mux, "doki", "swordfish-tacos", "203.0.113.5")
+	var sess SessionResponse
+	authDecode(t, home, &sess)
+	for i := 0; i < auth.AccountFreeFailures; i++ {
+		if rec := loginFrom(t, mux, "doki", "guess", fmt.Sprintf("192.0.2.%d", 10+i)); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("stranger's guess %d: status=%d want 401", i+1, rec.Code)
+		}
+	}
+	if rec := loginFrom(t, mux, "doki", "swordfish-tacos", "192.0.2.200"); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("a new address past the budget: status=%d, want 429 (the budget is spent)", rec.Code)
+	}
+	if rec := changeFrom(sess.Token, "198.51.100.200", "swordfish-tacos"); rec.Code != http.StatusOK {
+		t.Errorf("a signed-in member's password change from a new address during the attack: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// A wrong password then the right one: the count starts over.
+	tok2 := loginFrom(t, mux, "doki", "brand-new-passphrase", "198.51.100.200")
+	var sess2 SessionResponse
+	authDecode(t, tok2, &sess2)
+	for i := 1; i < sessionPasswordFailures; i++ {
+		changeFrom(sess2.Token, fmt.Sprintf("198.51.101.%d", i), "guess")
+	}
+	if rec := userReq(t, mux, http.MethodDelete, "/auth/account", sess2.Token, map[string]string{"password": "nope"}); rec.Code != http.StatusUnauthorized {
+		t.Errorf("delete account with the %dth wrong password: status=%d, want the session ended", sessionPasswordFailures, rec.Code)
+	}
+}
+
+// The addresses an account signs in from are recorded in the database, so a
+// redeploy (which forgets the in-memory trust) and signing out (which deletes
+// the session row) no longer turn a member's usual address into a stranger's
+// while someone keeps the account budget spent.
+func TestAuthKnownAddressSurvivesRestartAndSignOut(t *testing.T) {
+	app, mux := setupTestApp(t, []string{"doki"})
+	notifSignUp(t, mux, "doki", "swordfish-tacos")
+	home := loginFrom(t, mux, "doki", "swordfish-tacos", "203.0.113.5")
+	var sess SessionResponse
+	authDecode(t, home, &sess)
+	if rec := userReq(t, mux, http.MethodPost, "/auth/logout", sess.Token, nil); rec.Code != http.StatusNoContent {
+		t.Fatalf("sign out: status=%d", rec.Code)
+	}
+	// A redeploy: every in-memory budget and trusted address is forgotten.
+	app.authLimits.accounts = auth.NewAccountThrottle()
+	app.authLimits.lockout = auth.NewLockout()
+
+	for i := 0; i < auth.AccountFreeFailures; i++ {
+		if rec := loginFrom(t, mux, "doki", "guess", fmt.Sprintf("198.51.100.%d", i+1)); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("guess %d: status=%d want 401", i+1, rec.Code)
+		}
+	}
+	if rec := loginFrom(t, mux, "doki", "swordfish-tacos", "203.0.113.5"); rec.Code != http.StatusOK {
+		t.Errorf("the right password from home after a restart and a sign-out: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := loginFrom(t, mux, "doki", "swordfish-tacos", "198.51.100.200"); rec.Code != http.StatusTooManyRequests {
+		t.Errorf("an address not on record past the budget: status=%d, want 429", rec.Code)
+	}
+}
+
+// IPv6 is limited by /56: ISPs and tunnel brokers hand one customer a /56 or a
+// /48, so keyed by /64 that customer had a separate sign-up budget per network.
+// Sessions still record the /64.
+func TestAuthLimitsGroupIPv6By56(t *testing.T) {
+	app, mux := setupTestApp(t, []string{"doki"})
+	register := func(i int, addr string) int {
+		req := httptest.NewRequest(http.MethodPost, "/auth/register", strings.NewReader(fmt.Sprintf(`{"username":"v6user%d","password":"swordfish-tacos"}`, i)))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Forwarded-For", addr)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	// Each sign-up from a different /64 of the same /56.
+	for i := 0; i < registerPerHour; i++ {
+		if code := register(i, fmt.Sprintf("2001:db8:aa:%x::1", i)); code != http.StatusCreated {
+			t.Fatalf("register %d: status=%d", i, code)
+		}
+	}
+	if code := register(99, "2001:db8:aa:ff::1"); code != http.StatusTooManyRequests {
+		t.Errorf("another /64 of the same /56 past the limit: status=%d, want 429", code)
+	}
+	if code := register(100, "2001:db8:ab:0::1"); code != http.StatusCreated {
+		t.Errorf("a different /56: status=%d, want 201", code)
+	}
+
+	probe := httptest.NewRequest(http.MethodGet, "/", nil)
+	probe.Header.Set("CF-Connecting-IP", "2001:db8:1234:5678:aaaa:bbbb:cccc:dddd")
+	if got := app.rateKey(probe); got != "2001:db8:1234:5600::/56" {
+		t.Errorf("rateKey = %q, want the /56", got)
+	}
+	if got := app.clientIP(probe); got != "2001:db8:1234:5678::/64" {
+		t.Errorf("clientIP = %q, want the /64", got)
+	}
+	probe.Header.Set("CF-Connecting-IP", "198.51.100.8")
+	if got := app.rateKey(probe); got != "198.51.100.8" {
+		t.Errorf("IPv4 rateKey = %q, want the address", got)
 	}
 }

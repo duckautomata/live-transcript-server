@@ -671,18 +671,27 @@ func TestServer_GetTranscriptEndpoint(t *testing.T) {
 		t.Errorf("unexpected content for stream2: %v", lines)
 	}
 
-	// Test Get Non-existent Stream
+	// A stream that does not exist (a stale link to a stream retention has
+	// removed) is a 404, not an empty transcript.
 	req, _ = http.NewRequest("GET", fmt.Sprintf("/%s/transcript/invalid", key), nil)
 	rr = httptest.NewRecorder()
 	mux.ServeHTTP(rr, req)
-
-	// Should return empty list (or 200 with empty list), logic returns []model.Line{} which is valid JSON "[]"
-	if rr.Code != http.StatusOK {
-		t.Errorf("expected status OK for invalid stream, got %v", rr.Code)
+	if rr.Code != http.StatusNotFound {
+		t.Errorf("expected status 404 for an unknown stream, got %v body %q", rr.Code, rr.Body.String())
 	}
-	json.Unmarshal(rr.Body.Bytes(), &lines)
-	if len(lines) != 0 {
-		t.Errorf("expected empty list for invalid stream, got %v", lines)
+
+	// A stream with no lines yet is an empty JSON array. The raw body is
+	// checked on purpose: unmarshalling "null" into a slice also gives a
+	// zero-length slice, but the client reads .length on whatever it gets.
+	app.Store.UpsertStream(ctx, &model.Stream{ChannelID: key, StreamID: "empty", IsLive: false})
+	req, _ = http.NewRequest("GET", fmt.Sprintf("/%s/transcript/empty", key), nil)
+	rr = httptest.NewRecorder()
+	mux.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Errorf("expected status OK for a stream with no lines, got %v", rr.Code)
+	}
+	if body := strings.TrimSpace(rr.Body.String()); body != "[]" {
+		t.Errorf("expected body [] for a stream with no lines, got %q", body)
 	}
 }
 
@@ -707,12 +716,16 @@ func TestServer_GetTranscriptEndpointMetrics(t *testing.T) {
 		return rr.Code
 	}
 
-	// A rejected stream ID must not count as a fetch.
+	// A rejected stream ID must not count as a fetch, and neither must a
+	// stream that does not exist.
 	if code := get(fmt.Sprintf("/%s/transcript/../etc", key)); code == http.StatusOK {
 		t.Fatalf("expected invalid stream ID to be rejected, got %v", code)
 	}
+	if code := get(fmt.Sprintf("/%s/transcript/no-such-stream", key)); code != http.StatusNotFound {
+		t.Fatalf("expected an unknown stream to be a 404, got %v", code)
+	}
 	if got := testutil.ToFloat64(metrics.TotalTranscriptFetches.WithLabelValues(key)); got != 0 {
-		t.Errorf("expected 0 total fetches after a rejected request, got %v", got)
+		t.Errorf("expected 0 total fetches after rejected requests, got %v", got)
 	}
 
 	if code := get(fmt.Sprintf("/%s/transcript/%s", key, streamID)); code != http.StatusOK {
@@ -724,8 +737,10 @@ func TestServer_GetTranscriptEndpointMetrics(t *testing.T) {
 	if got := testutil.ToFloat64(metrics.StreamTranscriptFetches.WithLabelValues(key)); got != 1 {
 		t.Errorf("expected 1 stream fetch, got %v", got)
 	}
-	if got := testutil.CollectAndCount(metrics.TranscriptFetchLines, "lt_transcript_fetch_lines"); got == 0 {
-		t.Error("expected lt_transcript_fetch_lines to be observed")
+	// The series exists from startup (metrics.InitKey), so look at what it
+	// holds rather than whether it is there.
+	if count, sum := histogramCountAndSum(t, metrics.TranscriptFetchLines.WithLabelValues(key)); count != 1 || sum != 2 {
+		t.Errorf("expected one lt_transcript_fetch_lines observation of 2 lines, got count=%v sum=%v", count, sum)
 	}
 
 	// A new stream resets the per-stream gauge but not the total counter.
@@ -743,41 +758,76 @@ func TestServer_PastStreamFetchAgeMetric(t *testing.T) {
 	app, mux := setupTestApp(t, []string{key})
 	ctx := context.Background()
 
-	twoDaysAgo := time.Now().Add(-48 * time.Hour).UnixMicro()
-	app.Store.UpsertStream(ctx, &model.Stream{ChannelID: key, StreamID: "past", IsLive: false, ActivatedTime: twoDaysAgo})
+	// 47h, clear of the 2-day bucket boundary however long the test takes.
+	activated := time.Now().Add(-47 * time.Hour).UnixMicro()
+	app.Store.UpsertStream(ctx, &model.Stream{ChannelID: key, StreamID: "past", IsLive: false, ActivatedTime: activated})
 	app.Store.UpsertStream(ctx, &model.Stream{ChannelID: key, StreamID: "live", IsLive: true, ActivatedTime: time.Now().UnixMicro()})
 	// A row written before activated_time existed defaults to 0; an age
 	// measured from the epoch would be meaningless.
 	app.Store.UpsertStream(ctx, &model.Stream{ChannelID: key, StreamID: "legacy", IsLive: false, ActivatedTime: 0})
 
-	get := func(streamID string) {
+	get := func(streamID string, want int) {
 		t.Helper()
 		req, _ := http.NewRequest("GET", fmt.Sprintf("/%s/transcript/%s", key, streamID), nil)
 		rr := httptest.NewRecorder()
 		mux.ServeHTTP(rr, req)
-		if rr.Code != http.StatusOK {
-			t.Fatalf("expected status OK for %s, got %v", streamID, rr.Code)
+		if rr.Code != want {
+			t.Fatalf("expected status %v for %s, got %v", want, streamID, rr.Code)
 		}
 	}
 
 	// Only the past stream is a meaningful observation; the live stream, the
 	// legacy row, and a stream that does not exist are all skipped.
-	get("live")
-	get("legacy")
-	get("missing")
-	if got := testutil.CollectAndCount(metrics.PastStreamFetchAge, "lt_past_stream_fetch_age_seconds"); got != 0 {
-		t.Fatalf("expected no age observations for live/legacy/missing streams, got %v series", got)
+	get("live", http.StatusOK)
+	get("legacy", http.StatusOK)
+	get("missing", http.StatusNotFound)
+	// The series is created at startup (metrics.InitKey), so it is there,
+	// empty, before any fetch: what matters is that nothing was observed.
+	if count, _ := histogramCountAndSum(t, metrics.PastStreamFetchAge.WithLabelValues(key)); count != 0 {
+		t.Fatalf("expected no age observations for live/legacy/missing streams, got %v", count)
 	}
 
-	get("past")
+	get("past", http.StatusOK)
 	count, sum := histogramCountAndSum(t, metrics.PastStreamFetchAge.WithLabelValues(key))
 	if count != 1 {
 		t.Fatalf("expected 1 age observation, got %v", count)
 	}
-	// 48h, with enough slack to cover the test's own runtime.
-	if sum < 47*3600 || sum > 49*3600 {
-		t.Errorf("expected an age near 48h, got %v seconds", sum)
+	// 47h, with enough slack to cover the test's own runtime.
+	if sum < 46*3600 || sum > 48*3600 {
+		t.Errorf("expected an age near 47h, got %v seconds", sum)
 	}
+	// The buckets resolve the retention window to a day or better: 47h
+	// lands in (1.5d, 2d], and there are daily buckets on to 7 days, where
+	// the old ones jumped straight from 2 days to 7.
+	buckets := histogramBuckets(t, metrics.PastStreamFetchAge.WithLabelValues(key))
+	if got := buckets[1.5*86400]; got != 0 {
+		t.Errorf("expected nothing at or under 1.5 days, got %v", got)
+	}
+	if got := buckets[2*86400]; got != 1 {
+		t.Errorf("expected the fetch in the 2-day bucket, got %v", got)
+	}
+	if _, ok := buckets[3*86400]; !ok {
+		t.Error("expected a 3-day bucket inside the 7-day retention window")
+	}
+}
+
+// histogramBuckets reads a histogram series' cumulative bucket counts, keyed
+// by upper bound.
+func histogramBuckets(t *testing.T, o prometheus.Observer) map[float64]uint64 {
+	t.Helper()
+	m, ok := o.(prometheus.Metric)
+	if !ok {
+		t.Fatalf("observer %T is not a prometheus.Metric", o)
+	}
+	var pb dto.Metric
+	if err := m.Write(&pb); err != nil {
+		t.Fatalf("failed to read histogram: %v", err)
+	}
+	out := make(map[float64]uint64)
+	for _, b := range pb.GetHistogram().GetBucket() {
+		out[b.GetUpperBound()] = b.GetCumulativeCount()
+	}
+	return out
 }
 
 // histogramCountAndSum reads the observation count and total from a single
@@ -995,7 +1045,8 @@ func TestServer_MediaEndpoints(t *testing.T) {
 		t.Errorf("trimHandler: expected new clip_id, got same as input '1'")
 	}
 
-	// 7. Test clipHandler Missing Media
+	// 7. Test clipHandler Missing Media: the caller asked for lines that
+	// have none, which is theirs to fix, not a server fault.
 	clipReqMissing := map[string]any{
 		"stream_id": "s1",
 		"start":     0,
@@ -1007,8 +1058,8 @@ func TestServer_MediaEndpoints(t *testing.T) {
 	req.Header.Set("X-API-Key", apiKey)
 	rr = httptest.NewRecorder()
 	mux.ServeHTTP(rr, req)
-	if rr.Code != http.StatusInternalServerError {
-		t.Errorf("clipHandler missing media: expected 500, got %v body: %s", rr.Code, rr.Body.String())
+	if rr.Code != http.StatusNotFound {
+		t.Errorf("clipHandler missing media: expected 404, got %v body: %s", rr.Code, rr.Body.String())
 	}
 
 	// 8. Test clipHandler MP4 Sidecar
@@ -1428,7 +1479,7 @@ func TestPostClipHandler_StreamID(t *testing.T) {
 
 	mux.ServeHTTP(rr, req)
 
-	if rr.Code == http.StatusMethodNotAllowed || strings.Contains(rr.Body.String(), "Video clipping is disabled") {
+	if strings.Contains(rr.Body.String(), "Video clipping is disabled") {
 		t.Errorf("Handler used wrong stream media type. Expected video (s1), got audio (s2 behavior).")
 	}
 }

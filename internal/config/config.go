@@ -50,6 +50,18 @@ type StorageConfig struct {
 	R2   R2Config `yaml:"r2"`
 }
 
+// ClipsConfig bounds the public clip and trim endpoints. Both need no key and
+// run ffmpeg on this server, so on a small box they compete directly with the
+// worker's per-line media ingest for CPU and disk.
+type ClipsConfig struct {
+	// MaxConcurrent is how many clip or trim jobs may run at once, across
+	// every channel. A request that finds them all busy waits up to 15
+	// seconds for one to free up and is then turned away with a 503 and
+	// Retry-After.
+	// 0 or unset uses the default of 2.
+	MaxConcurrent int `yaml:"maxConcurrent"`
+}
+
 type DiscordBotConfig struct {
 	Token            string            `yaml:"token"`
 	ChannelIDs       []string          `yaml:"channelIds"`
@@ -95,7 +107,9 @@ type LiveDetectTwitchConfig struct {
 	EventSub bool `yaml:"eventSub"`
 	// EventSubSecret signs EventSub callbacks. Twitch requires 10-100 ASCII
 	// characters and never returns it on a read, so changing it invalidates
-	// every existing subscription and forces them to be recreated.
+	// every existing subscription. The callback URL carries a short
+	// fingerprint of it, which is how the reconciler recognises those and
+	// recreates them on its first pass, about ten seconds after startup.
 	// Generate with: openssl rand -hex 32
 	EventSubSecret string `yaml:"eventSubSecret"`
 	// PollSeconds is the Helix polling cadence. Values below 60 are clamped:
@@ -120,7 +134,11 @@ type LiveDetectYouTubeConfig struct {
 	// us a video id early, which is what lets the state poller catch the
 	// go-live within seconds instead of waiting for a discovery pass.
 	WebSub bool `yaml:"webSub"`
-	// WebSubSecret is the base secret for per-topic HMAC keys.
+	// WebSubSecret is the base secret for per-topic HMAC keys, and for the
+	// token in the callback URL that ties the hub's verification handshake to
+	// a subscription this server asked for. Changing it moves the callback:
+	// the renewal at startup subscribes the new one, and the old subscription
+	// lapses with its lease.
 	// Generate with: openssl rand -hex 32
 	WebSubSecret string `yaml:"webSubSecret"`
 	// DiscoverySeconds is how often the uploads and members-only playlists are
@@ -222,6 +240,7 @@ type Config struct {
 	ArchiveKey string           `yaml:"archiveKey"`
 	Database   DatabaseConfig   `yaml:"database"`
 	Storage    StorageConfig    `yaml:"storage"`
+	Clips      ClipsConfig      `yaml:"clips"`
 	Channels   []ChannelConfig  `yaml:"channels"`
 	LiveDetect LiveDetectConfig `yaml:"liveDetect"`
 	Discord    DiscordConfig    `yaml:"discord"`

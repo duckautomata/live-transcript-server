@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 	"unicode/utf8"
 
 	"live-transcript-server/internal/announce"
+	"live-transcript-server/internal/auth"
 	"live-transcript-server/internal/livedetect"
 	"live-transcript-server/internal/model"
 )
@@ -684,5 +686,103 @@ func TestNotificationsPreviewClipsAnOverLongDraft(t *testing.T) {
 	notifDecode(t, rec, &resp)
 	if n := utf8.RuneCountInString(resp.Content); n > announce.MaxContentLength {
 		t.Errorf("previewed content is %d runes, over Discord's limit", n)
+	}
+}
+
+// Previews are limited per account: past the limit the editor gets a 429
+// with a Retry-After (and keeps its last good preview), while another
+// account is unaffected.
+func TestNotificationsPreviewIsLimitedPerAccount(t *testing.T) {
+	app, mux, _ := notifDetectApp(t)
+	app.authLimits.preview = auth.NewLimiter(2, time.Minute)
+	draft := notificationDraftRequest{Event: notifDescriptionDraft(), Trigger: "live"}
+
+	for i := 0; i < 2; i++ {
+		if rec := notifReq(t, mux, http.MethodPost, notifBase+"/preview", draft); rec.Code != http.StatusOK {
+			t.Fatalf("preview %d: status=%d body=%s", i+1, rec.Code, rec.Body.String())
+		}
+	}
+	rec := notifReq(t, mux, http.MethodPost, notifBase+"/preview", draft)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("preview past the limit: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if ra, err := strconv.Atoi(rec.Header().Get("Retry-After")); err != nil || ra < 1 || ra > 60 {
+		t.Errorf("Retry-After = %q, want seconds within the minute", rec.Header().Get("Retry-After"))
+	}
+	if msg := notifErrorText(rec); !strings.Contains(msg, "Too many previews") {
+		t.Errorf("error = %q", msg)
+	}
+
+	other := notifSignUp(t, mux, "another-fan", "another passphrase")
+	if rec := userReq(t, mux, http.MethodPost, notifBase+"/preview", other, draft); rec.Code != http.StatusOK {
+		t.Errorf("another account's preview: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+// Renders share a small process-wide pool: when no slot frees in time the
+// answer is a 503 with a Retry-After, and the next preview renders normally
+// once one does.
+func TestNotificationsPreviewBusyAnswers503(t *testing.T) {
+	app, mux, _ := notifDetectApp(t)
+	app.authLimits.previews = auth.NewGuard(1, 20*time.Millisecond)
+	draft := notificationDraftRequest{Event: notifDescriptionDraft(), Trigger: "live"}
+
+	held, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		app.authLimits.previews.Do(context.Background(), func() {
+			close(held)
+			<-release
+		})
+	}()
+	<-held
+	rec := notifReq(t, mux, http.MethodPost, notifBase+"/preview", draft)
+	close(release)
+	<-done
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("preview with every slot taken: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if ra := rec.Header().Get("Retry-After"); ra != previewRetryAfter {
+		t.Errorf("Retry-After = %q, want %q", ra, previewRetryAfter)
+	}
+	if msg := notifErrorText(rec); !strings.Contains(msg, "busy") {
+		t.Errorf("error = %q", msg)
+	}
+	if rec := notifReq(t, mux, http.MethodPost, notifBase+"/preview", draft); rec.Code != http.StatusOK {
+		t.Errorf("preview with the slot free again: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+// The editor is told how often a field may use {description}; a rule over
+// it is refused with the field named, while a draft over it still previews,
+// with the uses past the bound blank and the output within Discord's limits.
+func TestNotificationsDescriptionUsesAreBounded(t *testing.T) {
+	app, mux, _ := notifDetectApp(t)
+	if err := app.ObserveLive(context.Background(), livedetect.Broadcast{
+		Platform: livedetect.PlatformYouTube, ChannelKey: "doki", ID: "ytlive1",
+		URL: livedetect.YouTubeWatchURL("ytlive1"), Title: "A YouTube stream", StartedAt: time.Now(),
+		Description: "First line of the description\nSecond line",
+	}, livedetect.MechanismYouTubeState); err != nil {
+		t.Fatalf("ObserveLive: %v", err)
+	}
+	if got := notifGet(t, mux, "doki").Limits.DescriptionUses; got != announce.MaxDescriptionUses {
+		t.Errorf("limits.descriptionUses = %d, want %d", got, announce.MaxDescriptionUses)
+	}
+
+	rule := notifRule("Too many", []string{"live"})
+	rule.Content = strings.Repeat("[{description:1}]", announce.MaxDescriptionUses+1)
+	rec := notifReq(t, mux, http.MethodPost, notifBase, rule)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(notifErrorText(rec), "message can use {description} at most") {
+		t.Errorf("saving a rule over the bound: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	rec = notifReq(t, mux, http.MethodPost, notifBase+"/preview", notificationDraftRequest{Event: rule, Trigger: "live"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("preview: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var resp NotificationPreviewResponse
+	notifDecode(t, rec, &resp)
+	if want := strings.Repeat("[First line of the description]", announce.MaxDescriptionUses) + "[]"; resp.Content != want {
+		t.Errorf("previewed content = %q, want %q", resp.Content, want)
 	}
 }

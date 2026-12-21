@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -14,7 +15,6 @@ import (
 	"live-transcript-server/internal/announce"
 	"live-transcript-server/internal/discord"
 	"live-transcript-server/internal/livedetect"
-	"live-transcript-server/internal/metrics"
 	"live-transcript-server/internal/model"
 	"live-transcript-server/internal/store"
 )
@@ -43,7 +43,29 @@ const (
 	// ruleWritesPerHour bounds creates, edits and deletes per account: each
 	// posts an audit record to the operator's webhook and wakes the admin page.
 	ruleWritesPerHour = 60
+	// previewsPerMinute bounds editor previews per account. The editor asks
+	// for one each time typing pauses for 350 ms, so steady editing makes one
+	// or two a second at most; this leaves room for that and nothing like
+	// the stream a script can send.
+	previewsPerMinute = 120
 )
+
+// Previews render server-side, and sign-up is open, so on top of the
+// per-account bound they share a small process-wide pool of render slots:
+// however many accounts preview at once, they cannot take every core from
+// transcript ingest on the same box. A request waits briefly for a slot and
+// is then told to retry; the editor keeps its last good preview meanwhile.
+const (
+	previewWait       = time.Second
+	previewRetryAfter = "1"
+)
+
+// previewSlots is how many previews may render at once: half the CPUs, at
+// least one and at most four. A render takes a millisecond or two, so even
+// one slot keeps up with far more editors than the site has.
+func previewSlots() int {
+	return min(max(runtime.NumCPU()/2, 1), 4)
+}
 
 // allowRuleWrite applies the per-account write bound, answering 429 itself.
 func (app *App) allowRuleWrite(w http.ResponseWriter, u *authedUser) bool {
@@ -90,6 +112,9 @@ type NotificationLimits struct {
 	Webhooks         int `json:"webhooks"`
 	CooldownSeconds  int `json:"cooldownSeconds"`
 	EventsPerChannel int `json:"eventsPerChannel"`
+	// DescriptionUses is how many times one text field may use
+	// {description}, bare or with a line count.
+	DescriptionUses int `json:"descriptionUses"`
 }
 
 // defaultCooldownSeconds is the suggested minimum gap for a new rule: long
@@ -116,6 +141,7 @@ func notificationLimits() NotificationLimits {
 		Webhooks:         announce.MaxWebhooksPerEvent,
 		CooldownSeconds:  announce.MaxCooldownSeconds,
 		EventsPerChannel: maxEventsPerUserPerChannel,
+		DescriptionUses:  announce.MaxDescriptionUses,
 	}
 }
 
@@ -480,11 +506,15 @@ func decodeNotificationDraft(w http.ResponseWriter, r *http.Request, cs *Channel
 // clipDraftTemplates bounds a draft's templates to what a rule may store. A
 // draft is rendered even when it does not validate, and one {description} can
 // expand to 5000 characters: a body of nothing but that placeholder, repeated
-// up to the request limit, would be rendered in full - hundreds of megabytes,
-// a dozen times over for the fit - only to be cut to Discord's limits
-// afterwards, and previews are not rate limited. Nothing longer than this can
-// be saved, so clipping loses nothing real; the editor reports the length
-// problem itself.
+// up to the request limit, would be rendered in full only to be cut to
+// Discord's limits afterwards. Nothing longer than this can be saved, so
+// clipping loses nothing real; the editor reports the length problem itself.
+//
+// The other half of the bound, how many times a field may use
+// {description}, needs no clipping here: the renderer expands only the first
+// announce.MaxDescriptionUses uses in a field and leaves the rest blank, for
+// drafts exactly as for rules stored before Normalize refused more. A draft
+// over it previews with the extra uses blank, and saving it says why.
 func clipDraftTemplates(ev *model.NotificationEvent) {
 	clip := func(s string, max int) string {
 		if utf8.RuneCountInString(s) <= max {
@@ -625,12 +655,34 @@ func previewBlanks(ev model.NotificationEvent, p announce.Payload) []previewBlan
 // there at go-live. The editor is told which parts are examples so it can
 // label them; a test send (postNotificationTestHandler) gets none of this
 // and goes out exactly as the detection stands.
-func (app *App) postNotificationPreviewHandler(w http.ResponseWriter, r *http.Request, cs *ChannelState, _ *authedUser) {
+//
+// Previews are limited per account (429) and share a process-wide pool of
+// render slots (503 when none frees in time), both with a Retry-After; the
+// account limit is checked first so a refused request costs nothing, not
+// even reading its body.
+func (app *App) postNotificationPreviewHandler(w http.ResponseWriter, r *http.Request, cs *ChannelState, u *authedUser) {
+	if ok, wait := app.authLimits.preview.Allow(strconv.FormatInt(u.User.ID, 10)); !ok {
+		tooMany(w, wait, "Too many previews. Try again in "+humanDuration(wait)+".")
+		return
+	}
 	req, trigger, ok := decodeNotificationDraft(w, r, cs)
 	if !ok {
 		return
 	}
-	payload := app.previewPayload(r.Context(), cs, trigger)
+	var resp NotificationPreviewResponse
+	if !app.authLimits.previews.Do(r.Context(), func() { resp = app.renderPreview(r.Context(), cs, req, trigger) }) {
+		w.Header().Set("Retry-After", previewRetryAfter)
+		writeJSONError(w, http.StatusServiceUnavailable, "The server is busy. Try again in a moment.")
+		return
+	}
+	writeJSON(w, resp)
+}
+
+// renderPreview builds a preview response: the draft rendered against the
+// channel's latest detection for the trigger, and what the editor is told
+// about where the details came from.
+func (app *App) renderPreview(ctx context.Context, cs *ChannelState, req *notificationDraftRequest, trigger announce.Trigger) NotificationPreviewResponse {
+	payload := app.previewPayload(ctx, cs, trigger)
 	sample := describeSample(payload)
 	if payload.Platform == announce.PlatformTwitch && payload.Ended {
 		if payload.Title == "" {
@@ -647,12 +699,12 @@ func (app *App) postNotificationPreviewHandler(w http.ResponseWriter, r *http.Re
 		blanks = append(blanks, previewBlank{Name: "{description}", Why: "room"})
 	}
 	sample["blanks"] = blanks
-	writeJSON(w, NotificationPreviewResponse{
+	return NotificationPreviewResponse{
 		Trigger: string(trigger),
 		Content: msg.Content,
 		Embed:   msg.Embed,
 		Sample:  sample,
-	})
+	}
 }
 
 // postNotificationTestHandler posts a draft's rendering to one webhook with
@@ -733,7 +785,6 @@ func (app *App) getAdminNotificationsHandler(w http.ResponseWriter, r *http.Requ
 	events, err := app.Store.ListChannelNotificationEvents(ctx, cs.Key)
 	if err != nil {
 		http.Error(w, "Database error", http.StatusInternalServerError)
-		metrics.Http500Errors.Inc()
 		slog.Error("failed to list notification events", "key", cs.Key, "func", "getAdminNotificationsHandler", "err", err)
 		return
 	}
@@ -818,7 +869,6 @@ func (app *App) deleteAdminNotificationLogHandler(w http.ResponseWriter, r *http
 	removed, err := app.Store.ClearNotificationLog(r.Context(), cs.Key)
 	if err != nil {
 		http.Error(w, "Database error", http.StatusInternalServerError)
-		metrics.Http500Errors.Inc()
 		slog.Error("failed to clear notification log", "key", cs.Key, "func", "deleteAdminNotificationLogHandler", "err", err)
 		return
 	}
@@ -848,7 +898,6 @@ func (app *App) deleteAdminDetectionsHandler(w http.ResponseWriter, r *http.Requ
 		now.Add(-detectionClearEndedGrace).Unix(), now.Add(-detectionClearVideoGrace).Unix())
 	if err != nil {
 		http.Error(w, "Database error", http.StatusInternalServerError)
-		metrics.Http500Errors.Inc()
 		slog.Error("failed to clear detection history", "key", cs.Key, "func", "deleteAdminDetectionsHandler", "err", err)
 		return
 	}
@@ -869,7 +918,6 @@ func (app *App) deleteAdminNotificationHandler(w http.ResponseWriter, r *http.Re
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 {
 		http.Error(w, "invalid notification event id", http.StatusBadRequest)
-		metrics.Http400Errors.Inc()
 		return
 	}
 
@@ -877,7 +925,6 @@ func (app *App) deleteAdminNotificationHandler(w http.ResponseWriter, r *http.Re
 	before, err := app.Store.GetNotificationEvent(r.Context(), cs.Key, id)
 	if err != nil {
 		http.Error(w, "Database error", http.StatusInternalServerError)
-		metrics.Http500Errors.Inc()
 		slog.Error("failed to look up notification event", "key", cs.Key, "func", "deleteAdminNotificationHandler", "id", id, "err", err)
 		return
 	}
@@ -890,7 +937,6 @@ func (app *App) deleteAdminNotificationHandler(w http.ResponseWriter, r *http.Re
 	rows, err := app.Store.DeleteNotificationEvent(r.Context(), cs.Key, id)
 	if err != nil {
 		http.Error(w, "Database error", http.StatusInternalServerError)
-		metrics.Http500Errors.Inc()
 		slog.Error("failed to delete notification event", "key", cs.Key, "func", "deleteAdminNotificationHandler", "id", id, "err", err)
 		return
 	}

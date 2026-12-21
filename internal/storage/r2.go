@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -105,6 +106,10 @@ func (s *R2Storage) Get(ctx context.Context, key string) (io.ReadCloser, error) 
 		Key:    aws.String(key),
 	})
 	if err != nil {
+		var noSuchKey *types.NoSuchKey
+		if errors.As(err, &noSuchKey) {
+			return nil, fmt.Errorf("failed to download from R2: %w: %w", ErrNotFound, err)
+		}
 		return nil, fmt.Errorf("failed to download from R2: %w", err)
 	}
 
@@ -168,26 +173,6 @@ func (s *R2Storage) DeleteFolder(ctx context.Context, key string) error {
 
 func (s *R2Storage) IsLocal() bool {
 	return false
-}
-
-// List returns every object key under prefix.
-func (s *R2Storage) List(ctx context.Context, prefix string) ([]string, error) {
-	paginator := s3.NewListObjectsV2Paginator(s.Client, &s3.ListObjectsV2Input{
-		Bucket: aws.String(s.Bucket),
-		Prefix: aws.String(ensureTrailingSlash(prefix)),
-	})
-
-	var keys []string
-	for paginator.HasMorePages() {
-		page, err := paginator.NextPage(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("failed to list objects in R2: %w", err)
-		}
-		for _, obj := range page.Contents {
-			keys = append(keys, aws.ToString(obj.Key))
-		}
-	}
-	return keys, nil
 }
 
 func (s *R2Storage) StreamExists(ctx context.Context, key string) (bool, error) {

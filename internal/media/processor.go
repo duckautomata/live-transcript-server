@@ -2,6 +2,7 @@
 package media
 
 import (
+	"context"
 	"fmt"
 	"os/exec"
 	"path/filepath"
@@ -11,22 +12,25 @@ import (
 // Processor is the ffmpeg seam. It replaces the old mutable package-level
 // Ffmpeg* function vars: tests substitute a fake Processor instead of
 // swapping globals.
+//
+// Every method takes a context and stops (killing ffmpeg) when it ends, so a
+// caller that gives up does not leave an encode burning CPU behind it.
 type Processor interface {
 	// Convert transcodes inputPath into outputPath, dropping any video
 	// stream.
-	Convert(inputPath, outputPath string) error
+	Convert(ctx context.Context, inputPath, outputPath string) error
 
 	// Remux rewrites inputPath's container into outputPath without
 	// re-encoding.
-	Remux(inputPath, outputPath string) error
+	Remux(ctx context.Context, inputPath, outputPath string) error
 
 	// Trim copies the [start, end) span of inputPath (seconds) into
 	// outputPath without re-encoding.
-	Trim(inputPath, outputPath string, start, end float64) error
+	Trim(ctx context.Context, inputPath, outputPath string, start, end float64) error
 
 	// ExtractFrame writes a single frame of inputPath into outputPath,
 	// scaled to the given height with aspect ratio preserved.
-	ExtractFrame(inputPath, outputPath string, height int) error
+	ExtractFrame(ctx context.Context, inputPath, outputPath string, height int) error
 }
 
 // FFmpeg implements Processor by shelling out to the ffmpeg binary on PATH.
@@ -35,61 +39,55 @@ type FFmpeg struct{}
 
 var _ Processor = FFmpeg{}
 
-func (FFmpeg) Remux(inputPath, outputPath string) error {
-	cmd := exec.Command("ffmpeg",
+// runFFmpeg runs ffmpeg with args under ctx. When ctx ends first, the process
+// is killed and the returned error wraps ctx's error rather than the bare
+// "signal: killed": callers tell a caller that went away from a real ffmpeg
+// failure with errors.Is(err, context.Canceled).
+func runFFmpeg(ctx context.Context, what string, args ...string) error {
+	output, err := exec.CommandContext(ctx, "ffmpeg", args...).CombinedOutput() // Capture both stdout and stderr
+	if err == nil {
+		return nil
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return fmt.Errorf("ffmpeg %s stopped: %w", what, ctxErr)
+	}
+	return fmt.Errorf("ffmpeg %s failed: %w, output: %s", what, err, string(output))
+}
+
+func (FFmpeg) Remux(ctx context.Context, inputPath, outputPath string) error {
+	return runFFmpeg(ctx, "conversion",
 		"-i", inputPath,
 		"-c", "copy",
 		"-movflags", "+faststart",
 		"-y",
 		outputPath)
-
-	output, err := cmd.CombinedOutput() // Capture both stdout and stderr
-	if err != nil {
-		return fmt.Errorf("ffmpeg conversion failed: %w, output: %s", err, string(output))
-	}
-
-	return nil
 }
 
-func (FFmpeg) Convert(inputPath, outputPath string) error {
+func (FFmpeg) Convert(ctx context.Context, inputPath, outputPath string) error {
 	// -vn disables video recording, keeping only the audio channel
-	cmd := exec.Command("ffmpeg", "-i", inputPath, "-vn", "-movflags", "+faststart", "-y", outputPath)
-
-	output, err := cmd.CombinedOutput() // Capture both stdout and stderr
-	if err != nil {
-		return fmt.Errorf("ffmpeg conversion failed: %w, output: %s", err, string(output))
-	}
-
-	return nil
+	return runFFmpeg(ctx, "conversion", "-i", inputPath, "-vn", "-movflags", "+faststart", "-y", outputPath)
 }
 
-func (FFmpeg) ExtractFrame(inputPath, outputPath string, height int) error {
+func (FFmpeg) ExtractFrame(ctx context.Context, inputPath, outputPath string, height int) error {
 	// -vf "scale=-1:height" maintains aspect ratio while setting height
 	scaleFilter := fmt.Sprintf("scale=-1:%d", height)
 
-	cmd := exec.Command("ffmpeg",
+	return runFFmpeg(ctx, "frame extraction",
 		"-i", inputPath,
 		"-vframes", "1",
 		"-vf", scaleFilter,
 		"-q:v", "5", // Standard quality for jpeg
 		"-y",
 		outputPath)
-
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("ffmpeg frame extraction failed: %w, output: %s", err, string(output))
-	}
-
-	return nil
 }
 
-func (FFmpeg) Trim(inputPath, outputPath string, start, end float64) error {
+func (FFmpeg) Trim(ctx context.Context, inputPath, outputPath string, start, end float64) error {
 	duration := end - start
 	if duration <= 0 {
 		return fmt.Errorf("invalid duration: %f", duration)
 	}
 
-	cmd := exec.Command("ffmpeg",
+	return runFFmpeg(ctx, "trim",
 		"-ss", fmt.Sprintf("%f", start),
 		"-i", inputPath,
 		"-t", fmt.Sprintf("%f", duration),
@@ -98,13 +96,6 @@ func (FFmpeg) Trim(inputPath, outputPath string, start, end float64) error {
 		"-movflags", "+faststart",
 		"-y",
 		outputPath)
-
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("ffmpeg trim failed: %w, output: %s", err, string(output))
-	}
-
-	return nil
 }
 
 // ChangeExtension replaces path's extension with newExt.

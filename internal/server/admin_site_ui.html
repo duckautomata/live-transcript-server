@@ -641,7 +641,7 @@
         <dt>Events</dt>
         <dd>Lists the account's notification events on every channel: triggers, each webhook by name and masked id, how often it has posted and its last error. Delete removes one event; the account keeps the rest.</dd>
         <dt>Unlock</dt>
-        <dd>Forgets every address's failed sign-in attempts against the username. Locks are per username and address and expire on their own (one minute, doubling, at most an hour, forgotten after an hour of quiet), so this only matters when someone is waiting right now.</dd>
+        <dd>Forgets every address's failed sign-in attempts against the username, and refills the account's own budget for wrong passwords. Locks are per username and address and expire on their own (one minute, doubling, at most an hour, forgotten after an hour of quiet). The account budget allows 20 wrong passwords from anywhere, then one every 5 minutes; while it is spent, only addresses the account signed in from in the last 30 days get straight through. Both clear themselves, so this only matters when someone is waiting right now. Against an attack still in progress it buys about 20 attempts before the budget is drained again: a member somewhere new may have to wait until the attack stops.</dd>
         <dt>Sign out all</dt>
         <dd>Ends every session of the account. The password still works; whoever holds it signs back in.</dd>
         <dt>Disable / Enable</dt>
@@ -861,7 +861,7 @@
         </div>
         <div class="row-actions">
           <button class="ghost small" data-act="events">${expanded.has(a.id) ? 'Hide events' : 'Events'}</button>
-          <button class="ghost small" data-act="unlock" title="Forget every address's failed sign-in attempts against this username">Unlock</button>
+          <button class="ghost small" data-act="unlock" title="Forget every address's failed sign-in attempts against this username and refill its wrong-password budget">Unlock</button>
           <button class="ghost small" data-act="signout" ${a.sessions ? '' : 'disabled'}>Sign out all</button>
           <button class="${a.disabledAt ? 'ghost' : 'danger'} small" data-act="${a.disabledAt ? 'enable' : 'disable'}">${a.disabledAt ? 'Enable' : 'Disable'}</button>
           <button class="danger small" data-act="delete-events" ${a.events ? '' : 'disabled'}>Delete events</button>

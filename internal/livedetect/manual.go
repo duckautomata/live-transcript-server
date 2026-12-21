@@ -251,32 +251,31 @@ type discoveryRequest struct {
 	reply chan error
 }
 
-// awaitDiscovery waits until the next scheduled pass is due, serving operator
-// requests in the meantime. It returns when that pass is due - later than
-// asked if a request ran a pass of its own - and false if the detector is
-// shutting down.
+// awaitDiscovery waits until the schedule has a pass due (discoveryWake),
+// serving operator requests in the meantime. It returns the schedule when that
+// pass is due - restarted from a request that ran a pass of its own - and
+// false if the detector is shutting down.
 //
 // It replaces a plain sleep. With one, a request would wait out the whole
 // discovery interval (two minutes by default) before the loop looked at it.
-func (d *Detector) awaitDiscovery(next time.Time) (time.Time, bool) {
+func (d *Detector) awaitDiscovery(s discoverySchedule) (discoverySchedule, bool) {
 	for {
-		wait := time.Until(next)
+		wait := time.Until(d.discoveryWake(s, time.Now()))
 		if wait <= 0 {
-			return next, true
+			return s, true
 		}
 		t := time.NewTimer(wait)
 		select {
 		case <-t.C:
-			return next, true
+			return s, true
 		case <-d.ctx.Done():
 			t.Stop()
-			return next, false
+			return s, false
 		case req := <-d.ytRequests:
 			t.Stop()
 			d.serveDiscoveryRequest(req)
 			if req.isPass {
-				now := time.Now()
-				next = now.Add(d.discoveryWait(now))
+				s = d.scheduleAfterFullPass(time.Now())
 			}
 		}
 	}

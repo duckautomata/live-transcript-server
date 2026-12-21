@@ -56,14 +56,14 @@ func TestAwaitDiscoveryRestartsTheScheduleOnlyAfterAPass(t *testing.T) {
 	d := membersDetector(t, &recordingSink{}, baseURL)
 	ctx := context.Background()
 	type result struct {
-		next time.Time
-		ok   bool
+		s  discoverySchedule
+		ok bool
 	}
 	done := make(chan result, 1)
-	await := func(next time.Time) {
+	await := func(full time.Time) {
 		go func() {
-			n, ok := d.awaitDiscovery(next)
-			done <- result{n, ok}
+			s, ok := d.awaitDiscovery(discoverySchedule{full: full, last: time.Now()})
+			done <- result{s, ok}
 		}()
 	}
 	noop := func(time.Time) error { return nil }
@@ -76,8 +76,8 @@ func TestAwaitDiscoveryRestartsTheScheduleOnlyAfterAPass(t *testing.T) {
 	}
 	select {
 	case r := <-done:
-		if !r.ok || !r.next.Equal(next) {
-			t.Errorf("after a check: next = %s, ok = %v; want the schedule untouched", r.next, r.ok)
+		if !r.ok || !r.s.full.Equal(next) {
+			t.Errorf("after a check: next = %s, ok = %v; want the schedule untouched", r.s.full, r.ok)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("the scheduled pass never fell due after a check was served")
@@ -99,8 +99,8 @@ func TestAwaitDiscoveryRestartsTheScheduleOnlyAfterAPass(t *testing.T) {
 		if r.ok {
 			t.Error("ok after Close; the loop must stop")
 		}
-		if want := before.Add(d.ytDiscoveryInterval()); r.next.Before(want) {
-			t.Errorf("next = %s after a manual pass, want at least %s", r.next, want)
+		if want := before.Add(d.ytDiscoveryInterval()); r.s.full.Before(want) {
+			t.Errorf("next = %s after a manual pass, want at least %s", r.s.full, want)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("awaitDiscovery did not return on Close")

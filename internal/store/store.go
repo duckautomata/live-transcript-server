@@ -177,11 +177,17 @@ func createSchema(db *sql.DB) error {
 		is_live BOOLEAN,
 		media_type TEXT,
 		activated_time INTEGER DEFAULT 0,
+		edited_fields INTEGER NOT NULL DEFAULT 0,
 		PRIMARY KEY (channel_id, stream_id)
 	);
 	`)
 	if err != nil {
 		return fmt.Errorf("error creating streams table: %w", err)
+	}
+	// edited_fields records which details an admin edited, so the worker's
+	// copy of a stream does not revert them (see UpsertStream).
+	if err := ensureColumn(db, "streams", "edited_fields", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
 	}
 
 	_, err = db.Exec(`
@@ -482,12 +488,33 @@ func createSchema(db *sql.DB) error {
 	if err != nil {
 		return fmt.Errorf("error creating sessions index: %w", err)
 	}
+	// login_addresses are the addresses each account has given its right
+	// password from, kept across sign-outs and restarts (sessions rows go
+	// with each sign-out). While the account-wide wrong-password budget is
+	// spent, these are the addresses still let through (auth.AccountThrottle).
+	// Pruned by age (CleanupLoginAddresses); a password change keeps only the
+	// changer's.
+	_, err = db.Exec(`
+	CREATE TABLE IF NOT EXISTS login_addresses (
+		user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		address TEXT NOT NULL,
+		last_at INTEGER NOT NULL,
+		PRIMARY KEY (user_id, address)
+	);
+	`)
+	if err != nil {
+		return fmt.Errorf("error creating login_addresses table: %w", err)
+	}
+
 	// Columns the accounts tables grew after they were first created.
 	for _, c := range []struct{ table, column, ddl string }{
 		{"users", "disabled_at", "INTEGER NOT NULL DEFAULT 0"},
 		{"users", "disabled_reason", "TEXT NOT NULL DEFAULT ''"},
 		{"sessions", "client", "TEXT NOT NULL DEFAULT ''"},
 		{"sessions", "address", "TEXT NOT NULL DEFAULT ''"},
+		// Wrong passwords given to a session's password checks (change
+		// password, delete account); the session ends past a few.
+		{"sessions", "password_failures", "INTEGER NOT NULL DEFAULT 0"},
 	} {
 		if err := ensureColumn(db, c.table, c.column, c.ddl); err != nil {
 			return err

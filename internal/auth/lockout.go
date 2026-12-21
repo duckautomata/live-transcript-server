@@ -10,7 +10,9 @@ import (
 //
 // It is keyed by the caller, not by the account alone - (username, address)
 // - so a stranger who knows a username cannot lock its owners out, which
-// matters when a whole mod team shares one account. Unknown usernames are
+// matters when a whole mod team shares one account. The ceiling across
+// addresses is AccountThrottle's, which slows guessing down instead of
+// locking anyone out. Unknown usernames are
 // keyed exactly like real ones, so the lockout answer does not reveal which
 // usernames exist. Failures decay: a key that has been quiet for as long as
 // the longest lock starts from its free attempts again, so an attacker has
