@@ -57,13 +57,25 @@ type PlaceholderLines struct {
 // is what gives way when a field would not fit (see expandField).
 const descriptionKey = "{description}"
 
+// MaxDescriptionUses bounds how many times one field may use {description},
+// bare or with a line count. It is the one value that runs to thousands of
+// characters, and every use is expanded and measured again at each step of a
+// field's fit (expandField): unbounded, a message of nothing but
+// "{description}" repeated cost a render hundreds of times what a real rule
+// does, and previews, test sends and every matching rule at go-live all pay
+// it. No template needs the description more than once or twice per field.
+// Normalize refuses more; a rule stored before the bound, and a draft that is
+// previewed without being valid, expand only their first uses and the rest
+// come up blank, so nothing can render at more than the cost of a valid rule.
+const MaxDescriptionUses = 3
+
 // Placeholders is every placeholder a template may use, in display order.
 var Placeholders = []Placeholder{
 	{Name: "{channel}", Description: "The channel's display name, e.g. Dokibird."},
 	{Name: "{title}", Description: "The stream or video title."},
 	{
 		Name:        descriptionKey,
-		Description: "YouTube only: the video's description, as it read when the stream or video was detected. {description} is all of it, {description:1} just the first line, {description:3} the first 3 lines. Blank on Twitch, which has no descriptions.",
+		Description: "YouTube only: the video's description, as it read when the stream or video was detected. {description} is all of it, {description:1} just the first line, {description:3} the first 3 lines. Blank on Twitch, which has no descriptions. A field can use it up to " + strconv.Itoa(MaxDescriptionUses) + " times.",
 		Label:       "Video description",
 		Lines:       &PlaceholderLines{Max: 20, Default: 3},
 	},
@@ -291,7 +303,8 @@ const noCap = -1
 
 // expander expands placeholders from one table of values. It exists so Render
 // can bound the description and see what each template line came to without
-// Expand's signature, or its behaviour, changing.
+// Expand's signature, or its behaviour, changing. It counts as it goes, so
+// one expander expands one field at a time.
 type expander struct {
 	values map[string]string
 	// descCap bounds, in runes, the value of every use of {description}; it is
@@ -302,13 +315,25 @@ type expander struct {
 	// message and the embed description): there a link value the template
 	// runs straight into more text is fenced, see runsOn.
 	linkified bool
+	// forms, when set, is where each form of {description} is worked out
+	// once for the whole render; it must hold values[descriptionKey]. Without
+	// it every use works its form out afresh.
+	forms *descriptionForms
+	// limit, when positive, lets expandLines stop as soon as what it has kept
+	// is longer than this many runes: the field's fit only needs to know that
+	// it overflowed, and all it does with the text then is cut it at the
+	// limit, which the part already kept is enough for.
+	limit int
+	// descUses counts the uses of {description} in the field so far, so that
+	// those past MaxDescriptionUses come up blank.
+	descUses int
 }
 
 // replace expands one placeholderPattern match; before and after are the
 // template text either side of it. known reports whether it named a
 // placeholder at all, and blank whether that placeholder's final value came
 // up empty - which is what expandLines decides a line's fate on.
-func (x expander) replace(m, before, after string) (out string, known, blank bool) {
+func (x *expander) replace(m, before, after string) (out string, known, blank bool) {
 	lead, key, lines, trail, ok := splitPlaceholder(m)
 	if !ok {
 		return m, false, false
@@ -317,18 +342,19 @@ func (x expander) replace(m, before, after string) (out string, known, blank boo
 	if !ok {
 		return m, false, false
 	}
-	if lines > 0 {
-		v = firstLines(v, lines)
-	}
-	if key == descriptionKey && x.descCap != noCap {
-		// A cut that kept nothing but its ellipsis is no description at all:
-		// when the text opens with a link longer than the cap, a lone "…"
-		// would otherwise count as a value and hold its line in place.
-		if c := cutAtWord(v, x.descCap); c != v && c == "…" {
+	switch {
+	case key == descriptionKey:
+		x.descUses++
+		if x.descUses > MaxDescriptionUses {
+			// Past the bound a use is blank, exactly like a missing
+			// description: its emphasis and, alone on its line, the line go
+			// with it.
 			v = ""
 		} else {
-			v = c
+			v = x.description(v, lines)
 		}
+	case lines > 0:
+		v = firstLines(v, lines)
 	}
 	if x.linkified && runsOn(v, lead, trail, before, after) {
 		v = "<" + v + ">"
@@ -341,12 +367,95 @@ func (x expander) replace(m, before, after string) (out string, known, blank boo
 	return lead + v + trail, true, v == ""
 }
 
+// description is the value of one use of {description}: its first lines
+// when a count was given, then held to descCap.
+func (x *expander) description(v string, lines int) string {
+	if x.forms != nil {
+		return x.forms.get(lines, x.descCap)
+	}
+	if lines > 0 {
+		v = firstLines(v, lines)
+	}
+	if x.descCap != noCap {
+		v = capDescription(v, nil, x.descCap)
+	}
+	return v
+}
+
+// capDescription holds one form of the description to descCap runes. runes is
+// the form as runes, or nil to have them made only if a cut is needed. A cut
+// that kept nothing but its ellipsis is no description at all: when the text
+// opens with a link longer than the cap, a lone "…" would otherwise count as
+// a value and hold its line in place.
+func capDescription(v string, runes []rune, descCap int) string {
+	c := cutAtWordRunes(v, runes, descCap)
+	if c != v && c == "…" {
+		return ""
+	}
+	return c
+}
+
+// descriptionForms works out each form of {description} a render asks for
+// once: the whole text or its first N lines, and that form held to the cap
+// being tried. A render of one field tries a dozen caps, and the same form
+// may be used more than once in it, so without this every use of every try
+// would take the whole description apart again. One belongs to one render of
+// one description text and is not safe for concurrent use.
+type descriptionForms struct {
+	text  string
+	forms map[int]*descriptionForm // by line count; 0 is the whole text
+}
+
+// descriptionForm is one form of the description and its latest cut. A render
+// tries one cap at a time, so the latest cut is the only one worth keeping.
+type descriptionForm struct {
+	text   string
+	n      int    // length of text in runes
+	runes  []rune // text as runes, made by the first cut that needs them
+	cutCap int
+	cut    string
+	hasCut bool
+}
+
+func newDescriptionForms(text string) *descriptionForms {
+	return &descriptionForms{text: text, forms: map[int]*descriptionForm{}}
+}
+
+// get returns the description as {description:lines} ({description} for
+// zero) under descCap.
+func (c *descriptionForms) get(lines, descCap int) string {
+	f := c.forms[lines]
+	if f == nil {
+		text := c.text
+		if lines > 0 {
+			text = firstLines(text, lines)
+		}
+		f = &descriptionForm{text: text, n: utf8.RuneCountInString(text)}
+		c.forms[lines] = f
+	}
+	if descCap == noCap || f.n <= descCap {
+		return f.text
+	}
+	if !f.hasCut || f.cutCap != descCap {
+		if f.runes == nil {
+			f.runes = []rune(f.text)
+		}
+		f.cut, f.cutCap, f.hasCut = capDescription(f.text, f.runes, descCap), descCap, true
+	}
+	return f.cut
+}
+
 // expandAll substitutes every placeholder in s and touches nothing else.
 // visit, when set, is told what each match came to.
-func (x expander) expandAll(s string, visit func(known, blank bool)) string {
+func (x *expander) expandAll(s string, visit func(known, blank bool)) string {
+	return x.expandAt(s, placeholderPattern.FindAllStringIndex(s, -1), visit)
+}
+
+// expandAt is expandAll with the placeholder matches in s already found.
+func (x *expander) expandAt(s string, locs [][]int, visit func(known, blank bool)) string {
 	var b strings.Builder
 	last := 0
-	for _, loc := range placeholderPattern.FindAllStringIndex(s, -1) {
+	for _, loc := range locs {
 		out, known, blank := x.replace(s[loc[0]:loc[1]], s[:loc[0]], s[loc[1]:])
 		if visit != nil {
 			visit(known, blank)
@@ -359,8 +468,9 @@ func (x expander) expandAll(s string, visit func(known, blank bool)) string {
 	return b.String()
 }
 
-// expand substitutes every placeholder and touches nothing else.
-func (x expander) expand(template string) string {
+// expand substitutes every placeholder in one field and touches nothing else.
+func (x *expander) expand(template string) string {
+	x.descUses = 0
 	return x.expandAll(template, nil)
 }
 
@@ -408,9 +518,11 @@ func runsOn(v, lead, trail, before, after string) bool {
 //
 // A line-aware placeholder also takes a line count: {description:3} is the
 // first 3 lines of text of {description}. A count anywhere else ({title:2}),
-// or one that is not 1 to 99, is left as written.
+// or one that is not 1 to 99, is left as written. Uses of {description} past
+// MaxDescriptionUses come up blank.
 func Expand(template string, values map[string]string) string {
-	return expander{values: values, descCap: noCap}.expand(template)
+	x := expander{values: values, descCap: noCap}
+	return x.expand(template)
 }
 
 // expandLines expands a multi-line template field and applies the one layout
@@ -430,12 +542,44 @@ func Expand(template string, values map[string]string) string {
 // AUTHOR wrote; a value spanning several lines still sits on one template
 // line. Splitting first changes nothing else, since no placeholder can span a
 // line break.
-func (x expander) expandLines(template string) string {
+//
+// With a limit set, the walk stops at the first kept line that takes the
+// trimmed output past it, and returns what it has. A kept line is never
+// taken back, so that is a prefix of the whole output, already over the
+// limit once trimmed; it fails the fit just as the whole would, and cut at
+// the limit it reads the same (see expandField).
+func (x *expander) expandLines(template string) string {
+	return x.expandParsed(parseLines(template))
+}
+
+// templateLine is one line of a template with its placeholder matches found.
+// A field is expanded a dozen times over while its fit is searched for
+// (expandField), and finding the matches is most of what one expansion costs,
+// so it is done once per field.
+type templateLine struct {
+	text string
+	locs [][]int
+}
+
+// parseLines splits a template into its lines and finds the placeholders in
+// each.
+func parseLines(template string) []templateLine {
 	lines := strings.Split(template, "\n")
+	out := make([]templateLine, len(lines))
+	for i, line := range lines {
+		out[i] = templateLine{text: line, locs: placeholderPattern.FindAllStringIndex(line, -1)}
+	}
+	return out
+}
+
+// expandParsed is expandLines for a template parseLines has taken apart.
+func (x *expander) expandParsed(lines []templateLine) string {
+	x.descUses = 0
 	kept := make([]string, 0, len(lines))
+	var size trimmedSize
 	for i := 0; i < len(lines); i++ {
 		emptied, filled := 0, 0
-		out := x.expandAll(lines[i], func(known, blank bool) {
+		out := x.expandAt(lines[i].text, lines[i].locs, func(known, blank bool) {
 			switch {
 			case !known:
 			case blank:
@@ -446,15 +590,47 @@ func (x expander) expandLines(template string) string {
 		})
 		if emptied == 0 || filled > 0 || strings.ContainsFunc(emojiToken.ReplaceAllString(out, ""), isWordRune) {
 			kept = append(kept, out)
+			if x.limit > 0 {
+				if len(kept) > 1 {
+					size.add("\n")
+				}
+				if size.add(out); size.runes() > x.limit {
+					break
+				}
+			}
 			continue
 		}
 		above := len(kept) == 0 || strings.TrimSpace(kept[len(kept)-1]) == ""
-		if above && i+1 < len(lines) && strings.TrimSpace(lines[i+1]) == "" {
+		if above && i+1 < len(lines) && strings.TrimSpace(lines[i+1].text) == "" {
 			i++
 		}
 	}
 	return strings.Join(kept, "\n")
 }
+
+// trimmedSize follows how many runes strings.TrimSpace would leave of the text
+// added so far: everything from its first non-space rune to its last.
+type trimmedSize struct {
+	started  bool
+	n        int // runes from the first non-space rune on
+	trailing int // of which trailing space
+}
+
+func (t *trimmedSize) add(s string) {
+	for _, r := range s {
+		switch {
+		case !unicode.IsSpace(r):
+			t.started = true
+			t.n++
+			t.trailing = 0
+		case t.started:
+			t.n++
+			t.trailing++
+		}
+	}
+}
+
+func (t *trimmedSize) runes() int { return t.n - t.trailing }
 
 // isWordRune reports whether a rune is something a reader would read as text.
 // Punctuation, emoji and markdown markers are not: a line of only those, next
@@ -489,24 +665,34 @@ const minDescriptionCap = 20
 // field fit is found by binary search over real renders. Nothing is
 // estimated; a render is only ever accepted after being measured, so the
 // result fits by construction, and the search costs a dozen expansions only
-// when a field overflows.
+// when a field overflows. Those stay cheap: a field holds at most
+// MaxDescriptionUses descriptions, each form of it is worked out once for the
+// whole search (forms), and a render that overflows stops where it does.
 //
 // A field that fits, and an overflowing field with no description to give,
 // render exactly as they always have.
 //
-// linkified is for a field Discord links bare addresses in (see
-// expander.linkified).
+// forms must hold values[descriptionKey]; nil makes one. linkified is for a
+// field Discord links bare addresses in (see expander.linkified).
 //
 // fit says what became of the description, because the editor tells the
 // author and the two outcomes read very differently: fitShortened is the
 // promise kept (the description gave way, everything else is whole), while
 // fitDropped means the author's own text left no room for it at all.
-func expandField(template string, values map[string]string, limit int, linkified bool) (out string, fit descriptionFit) {
+func expandField(template string, values map[string]string, forms *descriptionForms, limit int, linkified bool) (out string, fit descriptionFit) {
 	if limit <= 0 {
 		return "", fitWhole
 	}
+	if forms == nil {
+		forms = newDescriptionForms(values[descriptionKey])
+	}
+	// A render that does not fit may be only the start of the field (see
+	// expandLines); everything below only measures it or cuts it at the
+	// limit, for which the start is enough.
+	lines := parseLines(template)
 	render := func(descCap int) (string, bool) {
-		s := strings.TrimSpace(expander{values: values, descCap: descCap, linkified: linkified}.expandLines(template))
+		x := expander{values: values, descCap: descCap, linkified: linkified, forms: forms, limit: limit}
+		s := strings.TrimSpace(x.expandParsed(lines))
 		return s, utf8.RuneCountInString(s) <= limit
 	}
 	out, fits := render(noCap)
@@ -553,16 +739,23 @@ const (
 )
 
 // templateUses reports whether a template field has a working use of a
-// placeholder, bare or with a line count. It reads the template through the
-// same parser as the expansion, so a form that would be left as written
-// ({description:0}) does not count as a use.
+// placeholder, bare or with a line count.
 func templateUses(template, name string) bool {
+	return placeholderUses(template, name) > 0
+}
+
+// placeholderUses counts a template field's working uses of a placeholder,
+// bare or with a line count. It reads the template through the same parser
+// as the expansion, so a form that would be left as written
+// ({description:0}) does not count as a use.
+func placeholderUses(template, name string) int {
+	n := 0
 	for _, m := range placeholderPattern.FindAllString(template, -1) {
 		if _, key, _, _, ok := splitPlaceholder(m); ok && key == name {
-			return true
+			n++
 		}
 	}
-	return false
+	return n
 }
 
 // UsesPlaceholder reports whether a rule's visible text uses a placeholder,
@@ -593,12 +786,18 @@ func Render(ev model.NotificationEvent, rc RenderContext) Message {
 	// the content, gets the description with its links wrapped in <>, which
 	// Discord shows as the same link minus the card. Wrapped before anything
 	// is measured, so the fit is of the text that is really sent.
+	//
+	// Each text gets one set of description forms for every field that
+	// expands it, so a form two fields share is worked out once.
 	contentValues := values
+	forms := newDescriptionForms(values[descriptionKey])
+	contentForms := forms
 	if values[descriptionKey] != "" {
 		contentValues = maps.Clone(values)
 		contentValues[descriptionKey] = angleWrapURLs(values[descriptionKey])
+		contentForms = newDescriptionForms(contentValues[descriptionKey])
 	}
-	content, fit := expandField(ev.Content, contentValues, MaxContentLength, true)
+	content, fit := expandField(ev.Content, contentValues, contentForms, MaxContentLength, true)
 	msg := Message{
 		Content:  content,
 		Mentions: MentionPolicy(ev.Content),
@@ -610,7 +809,7 @@ func Render(ev model.NotificationEvent, rc RenderContext) Message {
 
 	embed := map[string]any{}
 	total := 0
-	t, fit := expandField(ev.Embed.Title, values, MaxEmbedTitle, false)
+	t, fit := expandField(ev.Embed.Title, values, forms, MaxEmbedTitle, false)
 	msg.note(fit)
 	if t != "" {
 		embed["title"] = t
@@ -620,7 +819,7 @@ func Render(ev model.NotificationEvent, rc RenderContext) Message {
 	if rc.FooterOverride != "" {
 		footer = rc.FooterOverride
 	}
-	f, fit := expandField(footer, values, MaxEmbedFooter, false)
+	f, fit := expandField(footer, values, forms, MaxEmbedFooter, false)
 	msg.note(fit)
 	if f != "" {
 		embed["footer"] = map[string]string{"text": f}
@@ -630,7 +829,7 @@ func Render(ev model.NotificationEvent, rc RenderContext) Message {
 	// combined limit reachable: it is fitted into what the title and footer
 	// left of the total, so that squeeze too comes out of the video
 	// description rather than off the end of the author's text.
-	d, fit := expandField(ev.Embed.Description, values, min(MaxEmbedDescription, MaxEmbedTotal-total), true)
+	d, fit := expandField(ev.Embed.Description, values, forms, min(MaxEmbedDescription, MaxEmbedTotal-total), true)
 	msg.note(fit)
 	if d != "" {
 		embed["description"] = d
@@ -857,10 +1056,23 @@ const maxWordBackup = 40
 // that the result never gets shorter as max grows - expandField's binary
 // search depends on that.
 func cutAtWord(s string, max int) string {
+	return cutAtWordRunes(s, nil, max)
+}
+
+// cutAtWordRunes is cutAtWord for a caller that already holds s as runes, so
+// that cutting one long text to many lengths converts it once; nil runes are
+// made here, and only when s is too long. Beyond that conversion the work is
+// about max runes plus the word the cut falls in, not the length of s.
+func cutAtWordRunes(s string, runes []rune, max int) string {
 	if max <= 0 {
 		return ""
 	}
-	runes := []rune(s)
+	if runes == nil {
+		if utf8.RuneCountInString(s) <= max {
+			return s
+		}
+		runes = []rune(s)
+	}
 	if len(runes) <= max {
 		return s
 	}
@@ -880,7 +1092,8 @@ func cutAtWord(s string, max int) string {
 			cut = start
 		}
 	}
-	kept := []rune(strings.TrimRightFunc(string(runes[:cut]), unicode.IsSpace))
+	// kept only ever narrows runes; it is never written to.
+	kept := trimRightSpace(runes[:cut])
 	// The ellipsis must not touch a link either: Discord ends a bare link at
 	// whitespace, so "https://x.com/a…" is a clickable link to an address that
 	// does not exist. A link the cut ends on keeps a space before the
@@ -896,12 +1109,22 @@ func cutAtWord(s string, max int) string {
 		if len(kept)+2 <= max {
 			return string(kept) + " …"
 		}
-		kept = []rune(strings.TrimRightFunc(string(kept[:start]), unicode.IsSpace))
+		kept = trimRightSpace(kept[:start])
 	}
 	if len(kept) == 0 {
 		return "…"
 	}
 	return string(kept) + "…"
+}
+
+// trimRightSpace is strings.TrimRightFunc(s, unicode.IsSpace) for runes,
+// without the round trip through a string.
+func trimRightSpace(r []rune) []rune {
+	end := len(r)
+	for end > 0 && unicode.IsSpace(r[end-1]) {
+		end--
+	}
+	return r[:end]
 }
 
 // bareURLPattern finds the links in platform text. "<" and ">" end a link so
@@ -1068,6 +1291,15 @@ func Normalize(ev *model.NotificationEvent) error {
 	}
 	if utf8.RuneCountInString(e.Footer) > MaxEmbedFooter {
 		problems = append(problems, fmt.Sprintf("embed footer must be at most %d characters", MaxEmbedFooter))
+	}
+	// Bounded per field like the lengths, and for the same reason: it is what
+	// one render of the field can cost (see MaxDescriptionUses).
+	for _, f := range []struct{ name, value string }{
+		{"message", ev.Content}, {"embed title", e.Title}, {"embed description", e.Description}, {"embed footer", e.Footer},
+	} {
+		if placeholderUses(f.value, descriptionKey) > MaxDescriptionUses {
+			problems = append(problems, fmt.Sprintf("%s can use {description} at most %d times", f.name, MaxDescriptionUses))
+		}
 	}
 	if e.Color != "" {
 		if _, ok := ParseColor(e.Color); !ok {

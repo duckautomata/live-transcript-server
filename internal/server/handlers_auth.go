@@ -15,7 +15,6 @@ import (
 
 	"live-transcript-server/internal/auth"
 	"live-transcript-server/internal/config"
-	"live-transcript-server/internal/metrics"
 	"live-transcript-server/internal/model"
 	"live-transcript-server/internal/store"
 )
@@ -41,17 +40,26 @@ import (
 //   - passwords are argon2id-hashed (internal/auth) and never logged;
 //   - only the SHA-256 of a session token is stored, so a copy of the
 //     database contains no usable session;
-//   - sign-in attempts are limited per address, and after a few wrong
-//     passwords the (username, address) pair waits a growing interval - per
-//     address so that a stranger cannot lock a shared account's owners out,
-//     and for unknown usernames too so the wait reveals nothing;
+//   - sign-in attempts are limited per address (an IPv6 client by its /56,
+//     see rateKey), and after a few wrong passwords the (username, address)
+//     pair waits a growing interval - per address so that a stranger cannot
+//     lock a shared account's owners out, and for unknown usernames too so
+//     the wait reveals nothing;
+//   - wrong passwords against one username also share an account-wide
+//     budget, whatever their address, which slows an attacker with many
+//     addresses to a dozen guesses an hour without holding back the
+//     addresses the account is known to use (auth.AccountThrottle; the
+//     addresses are recorded in the database, so restarts and sign-outs do
+//     not forget them);
 //   - a wrong username and a wrong password get the same answer after the
 //     same work, so usernames cannot be enumerated through the sign-in form
 //     (registration necessarily says when a name is taken; it is limited per
 //     address for that reason among others);
 //   - every password check - sign-in, change password, delete account - goes
-//     through the same limits, and the number of password hashes in flight
-//     is capped process-wide;
+//     through the per-address limit and lockout, and the number of password
+//     hashes in flight is capped process-wide; the checks behind a session
+//     are bounded per session instead of by the account budget (see
+//     checkPassword);
 //   - a password change ends every other session, atomically.
 const (
 	maxAuthBody = 16 << 10
@@ -60,6 +68,11 @@ const (
 	registerPerHour = 5
 	// loginPerMinute is per address, on top of the per-account lockout.
 	loginPerMinute = 10
+	// sessionPasswordFailures is how many wrong passwords a session's own
+	// password checks (change password, delete account) may take before the
+	// session is ended. Above LockoutFreeFailures, so a member fumbling from
+	// one address meets the address lockout first.
+	sessionPasswordFailures = 10
 	// maxClientLength bounds the user agent kept with a session. Real user
 	// agents run to about 150 characters; the browser and system names the
 	// sessions list is derived from sit near the end.
@@ -75,9 +88,17 @@ type authLimits struct {
 	// and deletes per account: each one posts an audit record.
 	test   *auth.Limiter
 	writes *auth.Limiter
+	// preview bounds editor previews per account, and previews bounds how
+	// many render at once across the process (handlers_notifications.go).
+	preview  *auth.Limiter
+	previews *auth.Guard
 	// lockout is the per-(username, address) wait after wrong passwords;
 	// it applies to sign-in and to every other place a password is checked.
 	lockout *auth.Lockout
+	// accounts is the account-wide budget for wrong passwords, summed over
+	// every address (see auth.AccountThrottle); it applies wherever lockout
+	// does.
+	accounts *auth.AccountThrottle
 	// hashing bounds concurrent argon2 work across the whole process.
 	hashing *auth.Guard
 	// siteAdmin bounds wrong site-admin keys per address.
@@ -111,7 +132,10 @@ func newAuthLimits(cfg config.AccountsConfig) authLimits {
 		login:     auth.NewLimiter(loginPerMinute, time.Minute),
 		test:      auth.NewLimiter(testSendsPerHour, time.Hour),
 		writes:    auth.NewLimiter(ruleWritesPerHour, time.Hour),
+		preview:   auth.NewLimiter(previewsPerMinute, time.Minute),
+		previews:  auth.NewGuard(previewSlots(), previewWait),
 		lockout:   auth.NewLockout(),
+		accounts:  auth.NewAccountThrottle(),
 		hashing:   auth.NewGuard(hashSlots(), hashWait),
 		siteAdmin: auth.NewLimiter(siteAdminFailuresPerMinute, time.Minute),
 	}
@@ -196,7 +220,6 @@ func (app *App) authenticate(w http.ResponseWriter, r *http.Request) (*authedUse
 	if err != nil {
 		slog.Error("session lookup failed", "func", "authenticate", "err", err)
 		writeJSONError(w, http.StatusInternalServerError, "Database error")
-		metrics.Http500Errors.Inc()
 		return nil, false
 	}
 	if sess == nil {
@@ -254,11 +277,6 @@ func writeJSONError(w http.ResponseWriter, status int, msg string) {
 	if err := json.NewEncoder(w).Encode(map[string]string{"error": msg}); err != nil {
 		slog.Error("failed to write JSON error", "err", err)
 	}
-	if status >= 500 {
-		metrics.Http500Errors.Inc()
-	} else if status >= 400 {
-		metrics.Http400Errors.Inc()
-	}
 }
 
 // decodeJSONBody reads a small JSON body into v, answering 400 itself.
@@ -271,7 +289,8 @@ func decodeJSONBody(w http.ResponseWriter, r *http.Request, maxBytes int64, v an
 	return true
 }
 
-// clientIP is the address the request limiters and the lockout key on.
+// clientIP is the address a session is recorded under and an account's known
+// addresses are compared by (see rateKey for what the limiters count by).
 //
 // Behind Cloudflare or a reverse proxy the socket peer is the proxy, so the
 // address the proxy reports (CF-Connecting-IP, then the first X-Forwarded-For
@@ -282,6 +301,23 @@ func decodeJSONBody(w http.ResponseWriter, r *http.Request, maxBytes int64, v an
 // an IPv6 client is keyed by its /64, since one machine typically has a
 // whole /64 to pick fresh addresses from.
 func (app *App) clientIP(r *http.Request) string {
+	return app.clientKey(r, 64)
+}
+
+// rateKey is the address the request limiters (sign-up, sign-in, clips, the
+// site admin key) and the sign-in lockout count by: clientIP, but an IPv6
+// client by its /56. A /64 is one network; ISPs and free tunnel brokers hand
+// a single customer a /56 or a /48, and keyed by /64 that customer had 256 -
+// or 65,536 - separate budgets, enough to create accounts by the hundred
+// thousand an hour. The /64 stays for clientIP's comparisons, so session rows
+// and the addresses an account is known by keep matching.
+func (app *App) rateKey(r *http.Request) string {
+	return app.clientKey(r, 56)
+}
+
+// clientKey is the client's address (see clientIP), an IPv6 one cut to its
+// prefix of v6Bits.
+func (app *App) clientKey(r *http.Request, v6Bits int) string {
 	peer := r.RemoteAddr
 	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
 		peer = host
@@ -300,21 +336,21 @@ func (app *App) clientIP(r *http.Request) string {
 		forwarded = ""
 	}
 	if ip := net.ParseIP(forwarded); ip != nil {
-		return limiterKey(ip)
+		return addressKey(ip, v6Bits)
 	}
 	if peerIP != nil {
-		return limiterKey(peerIP)
+		return addressKey(peerIP, v6Bits)
 	}
 	return peer
 }
 
-// limiterKey is the string the limiters key an address by: the address
-// itself for IPv4, the /64 prefix for IPv6.
-func limiterKey(ip net.IP) string {
+// addressKey is the string an address is keyed by: the address itself for
+// IPv4, its prefix of v6Bits for IPv6.
+func addressKey(ip net.IP, v6Bits int) string {
 	if v4 := ip.To4(); v4 != nil {
 		return v4.String()
 	}
-	return ip.Mask(net.CIDRMask(64, 128)).String() + "/64"
+	return ip.Mask(net.CIDRMask(v6Bits, 128)).String() + "/" + strconv.Itoa(v6Bits)
 }
 
 func inAnyNet(ip net.IP, nets []*net.IPNet) bool {
@@ -446,7 +482,7 @@ func (app *App) postRegisterHandler(w http.ResponseWriter, r *http.Request) {
 	// The limit counts sign-ups that get this far, not every fumbled form:
 	// a rejected body costs nothing, while an account costs a row forever.
 	ip := app.clientIP(r)
-	if ok, wait := app.authLimits.register.Allow(ip); !ok {
+	if ok, wait := app.authLimits.register.Allow(app.rateKey(r)); !ok {
 		tooMany(w, wait, "Too many accounts created from this address. Try again in "+humanDuration(wait)+".")
 		return
 	}
@@ -474,6 +510,9 @@ func (app *App) postRegisterHandler(w http.ResponseWriter, r *http.Request) {
 	if err := app.Store.RecordLoginSuccess(r.Context(), id, now.Unix(), ""); err != nil {
 		slog.Warn("failed to stamp first login", "func", "postRegisterHandler", "err", err)
 	}
+	if err := app.Store.RecordLoginAddress(r.Context(), id, ip, now.Unix()); err != nil {
+		slog.Warn("failed to record the sign-up address", "func", "postRegisterHandler", "err", err)
+	}
 	slog.Info("account created", "func", "postRegisterHandler", "user", display, "ip", ip)
 	app.issueSession(w, r, user, now, http.StatusCreated)
 }
@@ -482,8 +521,8 @@ func (app *App) postRegisterHandler(w http.ResponseWriter, r *http.Request) {
 // wrong password, malformed body - is the same 401 in the same time.
 func (app *App) postLoginHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	ip := app.clientIP(r)
-	if ok, wait := app.authLimits.login.Allow(ip); !ok {
+	ip, rate := app.clientIP(r), app.rateKey(r)
+	if ok, wait := app.authLimits.login.Allow(rate); !ok {
 		tooMany(w, wait, "Too many sign-in attempts. Try again in "+humanDuration(wait)+".")
 		return
 	}
@@ -503,7 +542,7 @@ func (app *App) postLoginHandler(w http.ResponseWriter, r *http.Request) {
 			key = key[:auth.MaxUsernameLength]
 		}
 	}
-	lockKey := key + "|" + ip
+	lockKey := key + "|" + rate
 	if wait := app.authLimits.lockout.Locked(lockKey); wait > 0 {
 		tooMany(w, wait, "Too many failed sign-in attempts. Try again in "+humanDuration(wait)+".")
 		return
@@ -519,6 +558,10 @@ func (app *App) postLoginHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	gate, admitted := app.admitPasswordCheck(w, r, key, user, ip, "This account has had too many failed sign-in attempts.")
+	if !admitted {
+		return
+	}
 	// A wrong username and a wrong password get the same answer after the
 	// same amount of work.
 	ok := false
@@ -532,15 +575,18 @@ func (app *App) postLoginHandler(w http.ResponseWriter, r *http.Request) {
 			slog.Error("stored password hash is unreadable", "func", "postLoginHandler", "user", user.Username, "err", err)
 		}
 	}) {
+		app.passwordNotChecked(gate)
 		return
 	}
 	if !ok {
 		wait := app.authLimits.lockout.Fail(lockKey)
 		slog.Info("sign-in failed", "func", "postLoginHandler", "username", key, "known", user != nil, "ip", ip, "lock", wait)
+		app.passwordWrong(gate, user, "postLoginHandler")
 		unauthorized(w, failed)
 		return
 	}
 	app.authLimits.lockout.Reset(lockKey)
+	app.passwordRight(gate)
 	// Only the account's own password learns that it was disabled.
 	if user.DisabledAt > 0 {
 		slog.Info("disabled account tried to sign in", "func", "postLoginHandler", "user", user.Username, "ip", ip)
@@ -559,6 +605,9 @@ func (app *App) postLoginHandler(w http.ResponseWriter, r *http.Request) {
 	if err := app.Store.RecordLoginSuccess(r.Context(), user.ID, now.Unix(), rehash); err != nil {
 		slog.Warn("failed to record login", "func", "postLoginHandler", "err", err)
 	}
+	if err := app.Store.RecordLoginAddress(r.Context(), user.ID, ip, now.Unix()); err != nil {
+		slog.Warn("failed to record the sign-in address", "func", "postLoginHandler", "err", err)
+	}
 	slog.Info("signed in", "func", "postLoginHandler", "user", user.Username, "ip", ip)
 	app.issueSession(w, r, user, now, http.StatusOK)
 }
@@ -566,14 +615,21 @@ func (app *App) postLoginHandler(w http.ResponseWriter, r *http.Request) {
 // checkPassword verifies the signed-in account's password before a
 // sensitive change, with the same per-address limit, lockout and hashing
 // bound as sign-in: a stolen session must not become a free online oracle
-// for the password it never knew. On failure the response is written.
+// for the password it never knew. It is not held to the account-wide budget
+// (auth.AccountThrottle), which a stranger can keep spent from outside: a
+// member whose address changed since signing in must still be able to change
+// the password - the natural answer to that very attack. A session is
+// bounded on its own instead: past sessionPasswordFailures wrong passwords,
+// however many addresses they came from, it is ended. On failure the response
+// is written.
 func (app *App) checkPassword(w http.ResponseWriter, r *http.Request, u *authedUser, password, wrongMsg string) bool {
-	ip := app.clientIP(r)
-	if ok, wait := app.authLimits.login.Allow(ip); !ok {
+	ip, rate := app.clientIP(r), app.rateKey(r)
+	if ok, wait := app.authLimits.login.Allow(rate); !ok {
 		tooMany(w, wait, "Too many attempts. Try again in "+humanDuration(wait)+".")
 		return false
 	}
-	lockKey := strings.ToLower(u.User.Username) + "|" + ip
+	key := strings.ToLower(u.User.Username)
+	lockKey := key + "|" + rate
 	if wait := app.authLimits.lockout.Locked(lockKey); wait > 0 {
 		tooMany(w, wait, "Too many failed attempts. Try again in "+humanDuration(wait)+".")
 		return false
@@ -584,12 +640,111 @@ func (app *App) checkPassword(w http.ResponseWriter, r *http.Request, u *authedU
 	}
 	if !ok {
 		wait := app.authLimits.lockout.Fail(lockKey)
-		slog.Info("password check failed", "func", "checkPassword", "user", u.User.Username, "ip", ip, "path", r.URL.Path, "lock", wait)
+		failures, err := app.Store.RecordSessionPasswordFailure(r.Context(), u.Session.ID)
+		if err != nil {
+			slog.Error("failed to count a wrong password against the session", "func", "checkPassword", "err", err)
+		}
+		if failures >= sessionPasswordFailures {
+			if _, err := app.Store.DeleteSession(r.Context(), u.Session.TokenHash); err != nil {
+				slog.Error("failed to end a session after too many wrong passwords", "func", "checkPassword", "err", err)
+			}
+			slog.Warn("session ended after too many wrong passwords", "func", "checkPassword", "user", u.User.Username, "ip", ip, "path", r.URL.Path, "failures", failures)
+			unauthorized(w, "Too many wrong passwords. You have been signed out.")
+			return false
+		}
+		slog.Info("password check failed", "func", "checkPassword", "user", u.User.Username, "ip", ip, "path", r.URL.Path, "lock", wait, "sessionFailures", failures)
 		writeJSONError(w, http.StatusForbidden, wrongMsg)
 		return false
 	}
 	app.authLimits.lockout.Reset(lockKey)
+	if err := app.Store.ResetSessionPasswordFailures(r.Context(), u.Session.ID); err != nil {
+		slog.Warn("failed to clear the session's wrong passwords", "func", "checkPassword", "err", err)
+	}
+	// The right password vouches for this address as a sign-in would.
+	app.authLimits.accounts.Trust(key, ip)
+	if err := app.Store.RecordLoginAddress(r.Context(), u.User.ID, ip, time.Now().Unix()); err != nil {
+		slog.Warn("failed to record the address", "func", "checkPassword", "err", err)
+	}
 	return true
+}
+
+// passwordGate is one password check's standing in the account-wide budget
+// for wrong passwords (auth.AccountThrottle): which account and address, and
+// whether the check holds one of the account's allowances.
+type passwordGate struct {
+	key, ip  string
+	reserved bool
+}
+
+// admitPasswordCheck applies the account-wide budget to a sign-in for the
+// username key from ip. user is the account, or nil when there is no such
+// account - which is budgeted all the same, so the answer says nothing about
+// which usernames exist. It answers 429 itself, with msg and the wait, when
+// the account's budget is spent and ip is not an address the account is known
+// to use: one trusted in memory, or one the database has on record
+// (Store.IsKnownAddress: the right password from there within
+// auth.KnownAddressTTL, or a session of the account signed in from there).
+// The database lookup runs only then, so a normal sign-in costs no extra
+// query.
+func (app *App) admitPasswordCheck(w http.ResponseWriter, r *http.Request, key string, user *model.User, ip, msg string) (passwordGate, bool) {
+	gate := passwordGate{key: key, ip: ip}
+	accounts := app.authLimits.accounts
+	if accounts.Trusted(key, ip) {
+		return gate, true
+	}
+	wait := accounts.Take(key)
+	if wait == 0 {
+		gate.reserved = true
+		return gate, true
+	}
+	if user != nil {
+		since := time.Now().Add(-auth.KnownAddressTTL).Unix()
+		known, err := app.Store.IsKnownAddress(r.Context(), user.ID, ip, since)
+		if err != nil {
+			slog.Error("known address lookup failed", "func", "admitPasswordCheck", "err", err)
+		}
+		if known {
+			return gate, true
+		}
+	}
+	tooMany(w, wait, msg+" Try again in "+humanDuration(wait)+".")
+	return gate, false
+}
+
+// passwordRight settles a check that found the right password: the allowance
+// it held goes back, and its address is trusted for the account from now on.
+func (app *App) passwordRight(g passwordGate) {
+	if g.reserved {
+		app.authLimits.accounts.Refund(g.key)
+	}
+	app.authLimits.accounts.Trust(g.key, g.ip)
+}
+
+// passwordNotChecked settles a check that never ran (no hashing slot): it
+// was not a guess, so it costs the account nothing.
+func (app *App) passwordNotChecked(g passwordGate) {
+	if g.reserved {
+		app.authLimits.accounts.Refund(g.key)
+	}
+}
+
+// passwordWrong settles a wrong password: the allowance it held is spent.
+// When that was the last one the account is now being guessed at, which is
+// logged - at most once an allowance interval per account, since only an
+// allowance lets a further failure through. The username is named only when
+// the account exists: an unknown one may be a password typed into the
+// wrong field.
+func (app *App) passwordWrong(g passwordGate, user *model.User, fn string) {
+	if !g.reserved || !app.authLimits.accounts.Exhausted(g.key) {
+		return
+	}
+	if user != nil {
+		slog.Warn("account-wide wrong-password budget spent; sign-ins from addresses not on record wait for an allowance",
+			"func", fn, "user", user.Username, "ip", g.ip, "allowanceEvery", auth.AccountFailureInterval)
+		return
+	}
+	slog.Warn("account-wide wrong-password budget spent for an unknown username; sign-ins for it are slowed",
+		"func", fn, "ip", g.ip, "allowanceEvery", auth.AccountFailureInterval)
 }
 
 // issueSession creates a session for user and writes it out.
@@ -786,13 +941,20 @@ func (app *App) postPasswordHandler(w http.ResponseWriter, r *http.Request, u *a
 		writeJSONError(w, http.StatusInternalServerError, "Could not change the password.")
 		return
 	}
-	// The new hash and the end of every other session land together.
-	ended, err := app.Store.ChangePassword(r.Context(), u.User.ID, hash, time.Now().Unix(), u.Session.ID)
+	// The new hash, the end of every other session and the forgetting of
+	// every other address on record land together.
+	ip := app.clientIP(r)
+	ended, err := app.Store.ChangePassword(r.Context(), u.User.ID, hash, time.Now().Unix(), u.Session.ID, ip)
 	if err != nil {
 		slog.Error("failed to change password", "func", "postPasswordHandler", "err", err)
 		writeJSONError(w, http.StatusInternalServerError, "Database error")
 		return
 	}
+	// Addresses trusted on the strength of the old password are not trusted
+	// with the new one; only the address that changed it is.
+	key := strings.ToLower(u.User.Username)
+	app.authLimits.accounts.Forget(key)
+	app.authLimits.accounts.Trust(key, ip)
 	slog.Info("password changed", "func", "postPasswordHandler", "user", u.User.Username, "otherSessionsEnded", ended)
 	writeJSON(w, map[string]int64{"sessionsEnded": ended})
 }
@@ -816,20 +978,29 @@ func (app *App) deleteAccountHandler(w http.ResponseWriter, r *http.Request, u *
 		writeJSONError(w, http.StatusInternalServerError, "Database error")
 		return
 	}
+	// The username is free for someone else, who inherits none of this
+	// account's trusted addresses.
+	app.authLimits.accounts.Forget(strings.ToLower(u.User.Username))
 	slog.Info("account deleted", "func", "deleteAccountHandler", "user", u.User.Username)
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// cleanupSessions drops expired session rows. They are refused at lookup
-// regardless; this keeps the table from growing forever.
+// cleanupSessions drops expired session rows, and the sign-in addresses on
+// record past auth.KnownAddressTTL. Both are ignored at lookup regardless;
+// this keeps the tables from growing forever.
 func (app *App) cleanupSessions() {
-	removed, err := app.Store.CleanupExpiredSessions(context.Background(), time.Now().Unix())
+	now := time.Now()
+	removed, err := app.Store.CleanupExpiredSessions(context.Background(), now.Unix())
 	if err != nil {
 		slog.Error("failed to cleanup expired sessions", "func", "cleanupSessions", "err", err)
-		return
-	}
-	if removed > 0 {
+	} else if removed > 0 {
 		slog.Info("removed expired sessions", "func", "cleanupSessions", "count", removed)
+	}
+	forgotten, err := app.Store.CleanupLoginAddresses(context.Background(), now.Add(-auth.KnownAddressTTL).Unix())
+	if err != nil {
+		slog.Error("failed to cleanup sign-in addresses", "func", "cleanupSessions", "err", err)
+	} else if forgotten > 0 {
+		slog.Info("forgot old sign-in addresses", "func", "cleanupSessions", "count", forgotten)
 	}
 }
 

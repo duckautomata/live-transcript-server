@@ -221,16 +221,21 @@ func TestCreateEventSubSubscriptionBody(t *testing.T) {
 	}
 }
 
-func TestCallbackHost(t *testing.T) {
-	// Subscription cleanup is scoped by callback host so two deployments
-	// sharing a client id cannot delete each other's subscriptions.
-	if got := callbackHost("https://api.example.test/livedetect/twitch/eventsub"); got != "api.example.test" {
-		t.Errorf("callbackHost = %q", got)
+func TestCallbackOwner(t *testing.T) {
+	// Subscription cleanup is scoped by callback host and path so two
+	// deployments sharing a client id - on two hosts, or under two paths of
+	// one - cannot delete each other's subscriptions. The query is not part of
+	// it: that is the key fingerprint, which only says how current a
+	// subscription of ours is.
+	if got := callbackOwner("https://api.example.test/live/livedetect/twitch/eventsub?v=0123abcd"); got != "api.example.test/live/livedetect/twitch/eventsub" {
+		t.Errorf("callbackOwner = %q", got)
 	}
-	if got := callbackHost("https://OTHER.example.test/cb"); got != "other.example.test" {
-		t.Errorf("callbackHost should normalise case, got %q", got)
+	if got := callbackOwner("https://OTHER.example.test/cb"); got != "other.example.test/cb" {
+		t.Errorf("callbackOwner should normalise the host's case, got %q", got)
 	}
-	if got := callbackHost("://nonsense"); got != "" {
-		t.Errorf("an unparseable url should yield an empty host, got %q", got)
+	for _, raw := range []string{"://nonsense", "/no/host"} {
+		if got := callbackOwner(raw); got != "" {
+			t.Errorf("callbackOwner(%q) = %q, want empty for a url with no host", raw, got)
+		}
 	}
 }

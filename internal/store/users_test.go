@@ -61,7 +61,7 @@ func TestUsersLoginAndPasswordChange(t *testing.T) {
 	keep, _ := st.CreateSession(ctx, id, "keep", 1000, 9000, "", "")
 	st.CreateSession(ctx, id, "other-1", 1000, 9000, "", "")
 	st.CreateSession(ctx, id, "other-2", 1000, 9000, "", "")
-	ended, err := st.ChangePassword(ctx, id, "$new$", 7000, keep)
+	ended, err := st.ChangePassword(ctx, id, "$new$", 7000, keep, "")
 	if err != nil || ended != 2 {
 		t.Fatalf("ChangePassword = %d, %v; want 2 sessions ended", ended, err)
 	}
@@ -291,5 +291,113 @@ func TestSessionsListAndRevoke(t *testing.T) {
 	}
 	if s, _, _ := st.GetSessionByTokenHash(ctx, "hash-theirs", 1800); s == nil {
 		t.Error("the other account's session was touched")
+	}
+}
+
+// IsKnownAddress matches an account's own sessions by the address they signed
+// in from - expired ones too, until they are swept - and the addresses it has
+// given its right password from, which outlive a sign-out but not their age
+// limit or a password change. Nothing else.
+func TestIsKnownAddress(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+	id, _ := st.CreateUser(ctx, "doki", "doki", "$hash$", 1000)
+	other, _ := st.CreateUser(ctx, "mint", "mint", "$hash$", 1000)
+	if _, err := st.CreateSession(ctx, id, "hash-a", 1000, 2000, "", "203.0.113.1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateSession(ctx, other, "hash-b", 1000, 2000, "", "203.0.113.2"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateSession(ctx, id, "hash-c", 1000, 2000, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	known := func(user int64, address string, since int64) bool {
+		t.Helper()
+		got, err := st.IsKnownAddress(ctx, user, address, since)
+		if err != nil {
+			t.Fatalf("IsKnownAddress(%d, %q): %v", user, address, err)
+		}
+		return got
+	}
+	for _, c := range []struct {
+		user    int64
+		address string
+		want    bool
+	}{
+		{id, "203.0.113.1", true},
+		{id, "203.0.113.2", false}, // another account's address
+		{other, "203.0.113.2", true},
+		{id, "198.51.100.7", false},
+		{id, "", false}, // a session from before addresses were kept vouches for nothing
+	} {
+		if got := known(c.user, c.address, 0); got != c.want {
+			t.Errorf("IsKnownAddress(%d, %q) = %v; want %v", c.user, c.address, got, c.want)
+		}
+	}
+	// Expired but not swept still counts; swept does not.
+	if _, err := st.CleanupExpiredSessions(ctx, 3000); err != nil {
+		t.Fatal(err)
+	}
+	if known(id, "203.0.113.1", 0) {
+		t.Error("a swept session still counts")
+	}
+
+	// A recorded sign-in counts with no session behind it, until it is older
+	// than since or pruned.
+	if err := st.RecordLoginAddress(ctx, id, "198.51.100.7", 5000); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RecordLoginAddress(ctx, id, "198.51.100.7", 4000); err != nil { // an older one never moves it back
+		t.Fatal(err)
+	}
+	if !known(id, "198.51.100.7", 5000) {
+		t.Error("a recorded sign-in address is not known")
+	}
+	if known(other, "198.51.100.7", 0) {
+		t.Error("one account's address is known for another")
+	}
+	if known(id, "198.51.100.7", 5001) {
+		t.Error("a sign-in older than since still counts")
+	}
+	if n, err := st.CleanupLoginAddresses(ctx, 6000); err != nil || n != 1 {
+		t.Errorf("CleanupLoginAddresses = %d, %v; want 1", n, err)
+	}
+	if known(id, "198.51.100.7", 0) {
+		t.Error("a pruned address still counts")
+	}
+
+	// A password change keeps only the changer's address.
+	st.RecordLoginAddress(ctx, id, "198.51.100.8", 7000)
+	st.RecordLoginAddress(ctx, id, "198.51.100.9", 7000)
+	keep, _ := st.CreateSession(ctx, id, "hash-keep", 7000, 9000, "", "")
+	if _, err := st.ChangePassword(ctx, id, "$new$", 8000, keep, "198.51.100.9"); err != nil {
+		t.Fatal(err)
+	}
+	if known(id, "198.51.100.8", 0) || !known(id, "198.51.100.9", 8000) {
+		t.Error("after a password change, want only the changer's address known (and as of the change)")
+	}
+}
+
+// A session counts the wrong passwords given to its password checks, and the
+// right one clears the count.
+func TestSessionPasswordFailures(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+	id, _ := st.CreateUser(ctx, "doki", "doki", "$hash$", 1000)
+	sess, _ := st.CreateSession(ctx, id, "hash-a", 1000, 9000, "", "")
+	for want := 1; want <= 3; want++ {
+		if n, err := st.RecordSessionPasswordFailure(ctx, sess); err != nil || n != want {
+			t.Fatalf("failure %d: count = %d, %v", want, n, err)
+		}
+	}
+	if err := st.ResetSessionPasswordFailures(ctx, sess); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := st.RecordSessionPasswordFailure(ctx, sess); n != 1 {
+		t.Errorf("after a reset the count is %d, want 1", n)
+	}
+	if n, err := st.RecordSessionPasswordFailure(ctx, 999); err != nil || n != 0 {
+		t.Errorf("a missing session: count = %d, %v; want 0, nil", n, err)
 	}
 }

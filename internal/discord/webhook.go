@@ -6,9 +6,12 @@ package discord
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -113,21 +116,74 @@ func (d *Client) sendTo(webhookURL string, payload map[string]any) {
 
 	req, err := http.NewRequest("POST", webhookURL, bytes.NewBuffer(body))
 	if err != nil {
-		slog.Error("failed to create discord request", "err", err)
+		// The parse error quotes the whole URL, token included, so it is not
+		// logged: a URL that does not parse is a config mistake, and the
+		// masked form is enough to find it.
+		slog.Error("failed to create discord request: the webhook URL does not parse", "func", "Client.sendTo",
+			"webhook", maskWebhookURL(webhookURL))
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := d.httpClient.Do(req)
 	if err != nil {
-		slog.Error("failed to send discord notification", "err", err)
+		slog.Error("failed to send discord notification", "func", "Client.sendTo",
+			"webhook", maskWebhookURL(webhookURL), "err", scrubRequestError(err, webhookURL))
 		return
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 400 {
-		slog.Error("discord webhook returned error", "status", resp.Status)
+		slog.Error("discord webhook returned error", "func", "Client.sendTo",
+			"webhook", maskWebhookURL(webhookURL), "status", resp.Status)
 	}
+}
+
+// webhookIDPattern finds the webhook id in a Discord webhook path. The id is
+// not a secret (Discord shows it on the channel's integrations page) and it
+// is what tells two webhooks apart in a log; the token after it is the
+// credential.
+var webhookIDPattern = regexp.MustCompile(`/webhooks/(\d+)(?:/|$)`)
+
+// maskWebhookURL renders an operator webhook URL for the log: scheme, host
+// and webhook id, never the token, the rest of the path, the query or any
+// user info. Anyone who can read the logs (Loki, Grafana, the log files and
+// their backups) could otherwise post as every operator webhook. A URL that
+// does not parse says only that.
+func maskWebhookURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return "(unparseable webhook URL)"
+	}
+	if m := webhookIDPattern.FindStringSubmatch(u.Path); m != nil {
+		return u.Scheme + "://" + u.Host + "/api/webhooks/" + m[1] + "/••••"
+	}
+	return u.Scheme + "://" + u.Host + "/…"
+}
+
+// scrubRequestError strips the request URL out of a transport error before it
+// is logged. net/http wraps every failure of Client.Do in a *url.Error whose
+// text quotes the full URL - for a webhook, the token - and only a password in
+// the user info is redacted. The wrapped error (a DNS failure, a refused
+// connection, a timeout) says what went wrong without it. Any remaining copy
+// of the URL is replaced as well, so no error shape net/http may grow later
+// can carry the token into the log.
+func scrubRequestError(err error, webhookURL string) error {
+	if err == nil {
+		return nil
+	}
+	var uerr *url.Error
+	if errors.As(err, &uerr) && uerr.Err != nil {
+		err = uerr.Err
+	}
+	msg := err.Error()
+	if raw := strings.TrimSpace(webhookURL); raw != "" && strings.Contains(msg, raw) {
+		msg = strings.ReplaceAll(msg, raw, maskWebhookURL(raw))
+	}
+	if u, perr := url.Parse(strings.TrimSpace(webhookURL)); perr == nil && len(u.Path) > 1 && strings.Contains(msg, u.Path) {
+		msg = strings.ReplaceAll(msg, u.Path, "/…")
+	}
+	return errors.New(msg)
 }
 
 // NotifyStreamStart announces a stream going live. An all-digit streamID is

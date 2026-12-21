@@ -180,13 +180,19 @@ func (c *TwitchClient) do(ctx context.Context, method, path string, body []byte,
 	return errTwitchUnauthorized
 }
 
+// errTwitchConflict is a Helix 409.
+var errTwitchConflict = errors.New("twitch returned status 409")
+
 // decodeTwitchResponse turns a Helix response into an error or a decoded body.
 // Response bodies are never included in errors: they can echo request content.
 func decodeTwitchResponse(resp *http.Response, out any) error {
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		if resp.StatusCode == http.StatusUnauthorized {
+		switch resp.StatusCode {
+		case http.StatusUnauthorized:
 			return errTwitchUnauthorized
+		case http.StatusConflict:
+			return errTwitchConflict
 		}
 		return fmt.Errorf("twitch returned status %d", resp.StatusCode)
 	}
@@ -349,9 +355,16 @@ const (
 	EventSubStatusVerificationFailed  = "webhook_callback_verification_failed"
 )
 
+// errEventSubExists is Twitch's 409 to a create: the client id already has a
+// subscription of this type for this broadcaster. Twitch allows one per type
+// and condition per client id, WHATEVER ITS CALLBACK, so this is not success:
+// the one that exists may deliver to another deployment sharing the
+// credentials, or be ours under an address we no longer use. The reconciler
+// sorts out which (Detector.reconcileEventSub).
+var errEventSubExists = errors.New("twitch already has a subscription of this type for this broadcaster")
+
 // CreateEventSubSubscription registers a webhook subscription for one
-// broadcaster. A 409 means an identical subscription already exists, which is
-// success for our purposes - reconciliation adopts it.
+// broadcaster. It returns errEventSubExists when Twitch answers 409.
 func (c *TwitchClient) CreateEventSubSubscription(ctx context.Context, subType, broadcasterID, callback, secret string) (*EventSubSubscription, error) {
 	body, err := json.Marshal(map[string]any{
 		"type":      subType,
@@ -367,6 +380,9 @@ func (c *TwitchClient) CreateEventSubSubscription(ctx context.Context, subType, 
 		Data []EventSubSubscription `json:"data"`
 	}
 	err = c.do(ctx, http.MethodPost, "/eventsub/subscriptions", body, &resp)
+	if errors.Is(err, errTwitchConflict) {
+		return nil, errEventSubExists
+	}
 	if err != nil {
 		return nil, err
 	}

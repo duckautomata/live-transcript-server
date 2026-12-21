@@ -316,3 +316,46 @@ func TestWebsocketPartialSync(t *testing.T) {
 		t.Errorf("expected 150 lines in full sync, got %d", len(fullTranscript))
 	}
 }
+
+// Anyone can GET the WebSocket URL without upgrading, or keep connecting once
+// the channel is at its cap. Each of those used to write an Error line, so a
+// script could fill the log with them. A plain GET is answered 400 and logged
+// at Debug only; refusals at the cap are logged once a minute at most.
+func TestWebsocketRefusalsDoNotFloodTheLog(t *testing.T) {
+	key := "test-ws-log"
+	app, mux := setupTestApp(t, []string{key})
+	logs := notifCaptureLogs(t)
+	quiet := func() string {
+		var out []string
+		for _, line := range strings.Split(logs.String(), "\n") {
+			if strings.Contains(line, "level=INFO") || strings.Contains(line, "level=WARN") || strings.Contains(line, "level=ERROR") {
+				out = append(out, line)
+			}
+		}
+		return strings.Join(out, "\n")
+	}
+
+	for range 3 {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/"+key+"/websocket", nil))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("plain GET: status=%d, want 400", rec.Code)
+		}
+	}
+	if got := quiet(); got != "" {
+		t.Errorf("plain GETs of the websocket URL logged above Debug:\n%s", got)
+	}
+
+	// At the cap: every refusal is a 400, but only the first is logged.
+	app.Channels[key].Hub = ws.NewHub(key, 0)
+	for range 3 {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/"+key+"/websocket", nil))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("connect at the cap: status=%d, want 400", rec.Code)
+		}
+	}
+	if got := strings.Count(quiet(), "max number of connections"); got != 1 {
+		t.Errorf("refusals at the cap logged %d times, want once:\n%s", got, quiet())
+	}
+}

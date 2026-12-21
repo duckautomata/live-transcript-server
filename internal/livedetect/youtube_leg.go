@@ -2,6 +2,7 @@ package livedetect
 
 import (
 	"context"
+	"crypto/hmac"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -20,8 +21,9 @@ const (
 	// ytMinCycle is the floor on how often a cycle may actually issue a call,
 	// enforced after a wake because a wake bypasses NextWait's own floor.
 	ytMinCycle = time.Second
-	// ytRestartDiscovery is the discovery cadence while a channel is inside
-	// its post-broadcast restart window.
+	// ytRestartDiscovery is how often a channel inside its post-broadcast
+	// restart window has its playlists read, between the passes over every
+	// channel (youtubeDiscoverRestarts).
 	ytRestartDiscovery = 30 * time.Second
 	// ytDiscoveryStartDelay is how long after Start the first discovery pass
 	// runs. Operator requests are served from the moment the loop starts,
@@ -163,6 +165,10 @@ func (d *Detector) youtubeStateOnce() {
 				append(dr.logAttrs("Detector.youtubeStateOnce", now),
 					"after_consecutive_misses", ytMaxConsecutiveMisses)...)
 		}
+		// A stream made private or deleted as it ends - an unarchived karaoke
+		// stream, say - never reads as "ended", so this drop is the only end
+		// it will ever have.
+		d.endDroppedBroadcasts(dropped, now)
 		// Members-only content is expected to be returned like anything else.
 		// If it is not, members-only detection cannot work at all, and the
 		// only symptom would otherwise be notifications that never arrive.
@@ -171,6 +177,47 @@ func (d *Detector) youtubeStateOnce() {
 				"func", "Detector.youtubeStateOnce", "ids", droppedMembersOnly)
 		}
 		slog.Debug("youtube did not return watched ids", "func", "Detector.youtubeStateOnce", "ids", missing)
+	}
+}
+
+// endDroppedBroadcasts reports an end for every dropped entry that was seen
+// live and never had its end reported.
+//
+// Only the state poll seeing a video "ended" reports an end otherwise, and an
+// entry that leaves the watchlist will never be polled again: its ledger row
+// would keep ended_at = 0 for good, read as still live on the admin page and
+// in lt_livedetect_live_broadcasts, and be re-seeded and re-polled on every
+// restart only to be dropped again. SawLive rather than the live state, because
+// a row re-seeded from the ledger (SeedClaimed) is StateUnknown until it is
+// answered for. Reporting an end for a broadcast that later reappears is
+// harmless: the claim stays, so it cannot notify twice, and the end stamp is
+// guarded, so its only cost is an early ended_at.
+//
+// The channel gets the restart boost an ordinary end gives it. A stream pulled
+// as it ends is as likely to be restarted under a new id as any other.
+//
+// It takes a context of its own: a sweep drop is reported at the end of a
+// discovery pass, whose deadline may already be spent.
+func (d *Detector) endDroppedBroadcasts(drops []watchDrop, now time.Time) {
+	var owed []watchDrop
+	for _, dr := range drops {
+		if dr.endOwed() {
+			owed = append(owed, dr)
+		}
+	}
+	if len(owed) == 0 {
+		return
+	}
+	ctx, cancel := d.pollCtx(10 * time.Second)
+	defer cancel()
+	for _, dr := range owed {
+		slog.Info("a broadcast detected live left the watchlist without being seen to end; marking it ended",
+			dr.logAttrs("Detector.endDroppedBroadcasts", now)...)
+		if err := d.sink.ObserveEnded(ctx, PlatformYouTube, dr.VideoID); err != nil {
+			slog.Error("failed to mark a dropped youtube broadcast ended", "func", "Detector.endDroppedBroadcasts",
+				"key", dr.ChannelKey, "videoId", dr.VideoID, "err", err)
+		}
+		d.watch.BoostChannel(dr.ChannelKey, now)
 	}
 }
 
@@ -375,46 +422,110 @@ func (d *Detector) runYouTubeDiscovery() {
 	d.ytDiscoveryRunning.Store(true)
 	defer d.ytDiscoveryRunning.Store(false)
 
-	next := time.Now().Add(d.discoveryStartDelay)
+	start := time.Now()
+	s := discoverySchedule{full: start.Add(d.discoveryStartDelay), last: start}
 	for {
 		var ok bool
-		if next, ok = d.awaitDiscovery(next); !ok {
+		if s, ok = d.awaitDiscovery(s); !ok {
 			return
 		}
+		if time.Now().Before(s.full) {
+			d.youtubeDiscoverRestarts()
+			s.last = time.Now()
+			continue
+		}
 		d.youtubeDiscoverOnce()
-		now := time.Now()
-		next = now.Add(d.discoveryWait(now))
+		s = d.scheduleAfterFullPass(time.Now())
 	}
 }
 
-// discoveryWait shortens the discovery cadence while any channel is inside its
-// post-broadcast restart window.
+// discoverySchedule is when the discovery loop next has a pass to run.
 //
-// A restart mints a brand-new video id, so it can only be found by discovery ,
-// the state poller has nothing to look at. Without this the restart boost
-// recorded on the channel was never read by anything, and a talent restarting
-// a botched stream waited out the full fixed cadence.
-func (d *Detector) discoveryWait(now time.Time) time.Duration {
-	base := d.ytDiscoveryInterval()
-	for _, key := range d.ytTargets {
+// There are two kinds. A full pass reads every channel, on the configured
+// cadence. A restart pass reads only the channels inside their post-broadcast
+// restart window, every ytRestartDiscovery in between: a restart mints a
+// brand-new video id, which only discovery can find - the state poller has
+// nothing to look at - and a talent restarting a botched stream should not
+// wait out the full cadence for it.
+//
+// The restart pass is targeted on purpose. Speeding up the full pass instead
+// re-read every channel four times as often for half an hour after any one
+// stream ended, around 360 units a stream end with six channels, every one
+// of them spent on channels that had not just ended anything. On an
+// 8,000-unit budget that brought the daily blackout, when the budget runs out
+// and nothing on YouTube is detected until the reset, hours earlier.
+type discoverySchedule struct {
+	// full is when the next pass over every channel is due.
+	full time.Time
+	// last is when the most recent pass of either kind finished. The next
+	// restart pass is due ytRestartDiscovery after it.
+	last time.Time
+}
+
+// scheduleAfterFullPass restarts the schedule from a pass over every channel
+// that finished at now, scheduled or manual: the next full pass is a whole
+// interval out, and the restart window's next read ytRestartDiscovery out.
+func (d *Detector) scheduleAfterFullPass(now time.Time) discoverySchedule {
+	return discoverySchedule{full: now.Add(d.ytDiscoveryInterval()), last: now}
+}
+
+// discoveryWake is when the loop next has a pass to run: the full pass, or a
+// restart pass when one is due sooner and some channel is in its restart
+// window.
+func (d *Detector) discoveryWake(s discoverySchedule, now time.Time) time.Time {
+	if restart := s.last.Add(ytRestartDiscovery); restart.Before(s.full) && len(d.restartWindowChannels(now)) > 0 {
+		return restart
+	}
+	return s.full
+}
+
+// restartWindowChannels lists, sorted, the YouTube channel ids whose channel
+// is inside its post-broadcast restart window (watchlist.BoostChannel).
+func (d *Detector) restartWindowChannels(now time.Time) []string {
+	var out []string
+	for id, key := range d.ytTargets {
 		if d.watch.ChannelBoosted(key, now) {
-			return min(base, ytRestartDiscovery)
+			out = append(out, id)
 		}
 	}
-	return base
+	slices.Sort(out)
+	return out
 }
 
 // youtubeDiscoverOnce runs one discovery pass over every channel and reports
 // what it did. The scheduled loop ignores the report; a manual pass
 // (RunDiscoveryNow) hands it to the operator.
 func (d *Detector) youtubeDiscoverOnce() DiscoverySummary {
-	now := time.Now()
-
 	channels := make([]string, 0, len(d.ytTargets))
 	for id := range d.ytTargets {
 		channels = append(channels, id)
 	}
 	slices.Sort(channels)
+	return d.discoverChannels(channels, true)
+}
+
+// youtubeDiscoverRestarts is the restart pass: it reads the playlists of only
+// the channels inside their restart window (see discoverySchedule). It reads
+// the members-only playlist too, where the channel has one: a members-only
+// stream's restart is listed only there.
+func (d *Detector) youtubeDiscoverRestarts() {
+	if channels := d.restartWindowChannels(time.Now()); len(channels) > 0 {
+		d.discoverChannels(channels, false)
+	}
+}
+
+// discoverChannels reads the uploads and members-only playlists of the given
+// channels, seeds what is new, and reports what it did.
+//
+// full marks a pass over every channel. Only such a pass reaches a verdict on
+// the two discovery legs and sweeps the watchlist. A restart pass reads one or
+// two channels: letting its success count would reset the failure count a
+// full pass built up for some other channel every thirty seconds, so that
+// channel's broken playlist could not alert for as long as the window lasted,
+// and letting its failures count would bring an alert four times sooner than
+// failuresBeforeAlert means it to. It logs what it could not read instead.
+func (d *Detector) discoverChannels(channels []string, full bool) DiscoverySummary {
+	now := time.Now()
 	summary := DiscoverySummary{Channels: len(channels)}
 
 	ctx, cancel := d.pollCtx(d.discoveryPassTimeout)
@@ -491,6 +602,15 @@ func (d *Detector) youtubeDiscoverOnce() DiscoverySummary {
 		membersOK++
 	}
 
+	if !full {
+		if uploadsErr != nil || membersErr != nil {
+			slog.Warn("youtube restart-window discovery could not read every playlist; the next full pass retries them",
+				"func", "Detector.discoverChannels", "channels", len(channels),
+				"uploadsErr", uploadsErr, "membersErr", membersErr)
+		}
+		return summary
+	}
+
 	// A failure outranks the channels that were read, as it does for the
 	// members-only half: a channel whose uploads cannot be read is blind to a
 	// surprise go-live however healthy the others are.
@@ -532,6 +652,10 @@ func (d *Detector) youtubeDiscoverOnce() DiscoverySummary {
 		}
 		slog.Debug("watchlist swept", "func", "Detector.youtubeDiscoverOnce",
 			"dropped", len(drops), "retired", retired)
+		// Rare: an entry re-seeded from the ledger that no poll answered for
+		// with a verdict in a whole day ages out like any pending one, and
+		// takes its row's last chance of an end with it.
+		d.endDroppedBroadcasts(drops, now)
 	}
 	return summary
 }
@@ -987,6 +1111,39 @@ func (d *Detector) WebSubTopicSecret(topic string) string {
 		return ""
 	}
 	return d.websub.TopicSecret(topic)
+}
+
+// WebSubCallbackToken is what CheckWebSubCallbackToken made of the token a
+// request to the WebSub callback carried.
+type WebSubCallbackToken int
+
+const (
+	// WebSubTokenAbsent is a request with no token: the callback this server
+	// subscribed before tokens existed. Its pushes are still accepted on their
+	// signature until the hub lets that subscription lapse; a verification
+	// handshake on it is not, since nothing ties one to us.
+	WebSubTokenAbsent WebSubCallbackToken = iota
+	// WebSubTokenValid is this server's current token.
+	WebSubTokenValid
+	// WebSubTokenInvalid is any other token: a callback made with an earlier
+	// webSubSecret, or a guess.
+	WebSubTokenInvalid
+)
+
+// CheckWebSubCallbackToken classifies the token a request to the WebSub
+// callback carried (WebSubCallbackTokenParam), comparing in constant time.
+// Without WebSub, or on a nil receiver, every token is invalid.
+func (d *Detector) CheckWebSubCallbackToken(token string) WebSubCallbackToken {
+	if token == "" {
+		return WebSubTokenAbsent
+	}
+	if d == nil {
+		return WebSubTokenInvalid
+	}
+	if want := d.websub.CallbackToken(); want != "" && hmac.Equal([]byte(token), []byte(want)) {
+		return WebSubTokenValid
+	}
+	return WebSubTokenInvalid
 }
 
 // KnownWebSubTopic reports whether a topic belongs to a configured channel, so

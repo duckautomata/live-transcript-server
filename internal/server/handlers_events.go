@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"live-transcript-server/internal/metrics"
 	"live-transcript-server/internal/notify"
 )
 
@@ -130,7 +129,6 @@ func (app *App) getEventsHandler(w http.ResponseWriter, r *http.Request) {
 	channelsParam := r.URL.Query().Get("channels")
 	if channelsParam == "" {
 		http.Error(w, "Missing required parameter: channels", http.StatusBadRequest)
-		metrics.Http400Errors.Inc()
 		return
 	}
 	keys := strings.Split(channelsParam, ",")
@@ -138,7 +136,6 @@ func (app *App) getEventsHandler(w http.ResponseWriter, r *http.Request) {
 		keys[i] = strings.TrimSpace(keys[i])
 		if _, ok := app.Channels[keys[i]]; !ok {
 			http.Error(w, "Channel not found: "+keys[i], http.StatusNotFound)
-			metrics.Http400Errors.Inc()
 			slog.Warn("invalid channel name", "func", "getEventsHandler", "key", keys[i])
 			return
 		}

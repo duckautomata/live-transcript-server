@@ -2,7 +2,7 @@ package server
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -79,7 +80,6 @@ func (app *App) streamHandler(w http.ResponseWriter, r *http.Request, cs *Channe
 	allowedMediaTypes := []string{"audio", "clips"}
 	if !slices.Contains(allowedMediaTypes, mediaType) {
 		http.Error(w, "Invalid media type", http.StatusBadRequest)
-		metrics.Http400Errors.Inc()
 		return
 	}
 
@@ -88,12 +88,10 @@ func (app *App) streamHandler(w http.ResponseWriter, r *http.Request, cs *Channe
 	contentType, ok := mediaContentTypes[ext]
 	if !ok || ext == ".jpg" { // frames are served by getFrameHandler
 		http.Error(w, "Invalid extension", http.StatusBadRequest)
-		metrics.Http400Errors.Inc()
 		return
 	}
 	if !isValidID(requestedStreamID) || !isValidID(idStr) {
 		http.Error(w, "Invalid path", http.StatusBadRequest)
-		metrics.Http400Errors.Inc()
 		return
 	}
 	// Local storage path: BaseMediaFolder/streamID/type/filename
@@ -102,7 +100,6 @@ func (app *App) streamHandler(w http.ResponseWriter, r *http.Request, cs *Channe
 	if _, err := os.Stat(filePath); err != nil {
 		if os.IsNotExist(err) {
 			http.Error(w, "File not found", http.StatusNotFound)
-			metrics.Http400Errors.Inc()
 			slog.Warn("file not found for the requested id", "key", cs.Key, "func", "streamHandler", "requestedStreamID", requestedStreamID, "type", mediaType, "filename", filename)
 			return
 		}
@@ -143,14 +140,12 @@ func (app *App) getFrameHandler(w http.ResponseWriter, r *http.Request, cs *Chan
 
 	if ext != ".jpg" {
 		http.Error(w, "Invalid extension", http.StatusBadRequest)
-		metrics.Http400Errors.Inc()
 		slog.Warn("invalid extension", "key", cs.Key, "func", "getFrameHandler", "ext", ext)
 		return
 	}
 	idStr := strings.TrimSuffix(filename, ext)
 	if !isValidID(requestedStreamID) || !isValidID(idStr) {
 		http.Error(w, "Invalid path", http.StatusBadRequest)
-		metrics.Http400Errors.Inc()
 		return
 	}
 	filePath := filepath.Join(cs.BaseMediaFolder, requestedStreamID, "frame", idStr+ext)
@@ -191,26 +186,19 @@ func (app *App) downloadHandler(w http.ResponseWriter, r *http.Request, cs *Chan
 	requestedStreamID := r.PathValue("streamID")
 	mediaType := r.PathValue("type")
 
-	// "vod" is the full-stream render built from the admin page. It is served
-	// here rather than behind the admin key because a browser cannot attach
-	// the key to a plain download navigation - the same reasoning that has
-	// remote storage handing these files out from a public bucket URL.
-	validMediaTypes := []string{"audio", "clips", "frame", "vod"}
+	validMediaTypes := []string{"audio", "clips", "frame"}
 	if !slices.Contains(validMediaTypes, mediaType) {
 		http.Error(w, "Invalid media type", http.StatusBadRequest)
-		metrics.Http400Errors.Inc()
 		return
 	}
 
 	if !isValidID(requestedStreamID) {
 		http.Error(w, "Invalid stream ID", http.StatusBadRequest)
-		metrics.Http400Errors.Inc()
 		return
 	}
 
 	if _, err := os.Stat(filepath.Join(cs.BaseMediaFolder, requestedStreamID)); err != nil {
 		http.Error(w, "Stream not found", http.StatusNotFound)
-		metrics.Http400Errors.Inc()
 		slog.Warn("stream not found", "key", cs.Key, "func", "downloadHandler", "streamID", requestedStreamID)
 		return
 	}
@@ -219,14 +207,12 @@ func (app *App) downloadHandler(w http.ResponseWriter, r *http.Request, cs *Chan
 	idStr := strings.TrimSuffix(filename, ext)
 	if !isValidID(idStr) {
 		http.Error(w, "Invalid file name", http.StatusBadRequest)
-		metrics.Http400Errors.Inc()
 		return
 	}
 
 	contentType, ok := mediaContentTypes[ext]
 	if !ok {
 		http.Error(w, "Invalid file extension", http.StatusBadRequest)
-		metrics.Http400Errors.Inc()
 		return
 	}
 
@@ -257,7 +243,23 @@ func (app *App) getTranscriptHandler(w http.ResponseWriter, r *http.Request, cs 
 	streamID := r.PathValue("streamID")
 	if !isValidID(streamID) {
 		http.Error(w, "Invalid stream ID", http.StatusBadRequest)
-		metrics.Http400Errors.Inc()
+		return
+	}
+
+	// The stream is looked up first so an unknown one - typically a shared
+	// link to a stream retention has since removed - is a 404 the client can
+	// show, not a 200 with an empty transcript, and is not counted as a fetch.
+	lookupStart := time.Now()
+	stream, err := app.Store.GetStreamByID(r.Context(), cs.Key, streamID)
+	if err != nil {
+		http.Error(w, "Database error", http.StatusInternalServerError)
+		app.report500(r, err, "failed to look up stream for transcript", "key", cs.Key, "streamID", streamID)
+		return
+	}
+	metrics.RequestProcessingDuration.WithLabelValues("getTranscriptHandler", "stream_lookup", cs.Key).Observe(time.Since(lookupStart).Seconds())
+	if stream == nil {
+		// Not logged: stale links are routine, and anyone can send them.
+		http.Error(w, "Stream not found", http.StatusNotFound)
 		return
 	}
 
@@ -269,11 +271,16 @@ func (app *App) getTranscriptHandler(w http.ResponseWriter, r *http.Request, cs 
 		return
 	}
 	metrics.RequestProcessingDuration.WithLabelValues("getTranscriptHandler", "db_fetch", cs.Key).Observe(time.Since(dbFetchStart).Seconds())
+	if lines == nil {
+		// A stream with no lines yet is an empty array, never null: the client
+		// reads .length on whatever it gets back.
+		lines = []model.Line{}
+	}
 
 	metrics.TotalTranscriptFetches.WithLabelValues(cs.Key).Inc()
 	metrics.StreamTranscriptFetches.WithLabelValues(cs.Key).Inc()
 	metrics.TranscriptFetchLines.WithLabelValues(cs.Key).Observe(float64(len(lines)))
-	app.observePastStreamAge(r.Context(), cs, streamID)
+	observePastStreamAge(cs, stream)
 
 	jsonEncodeStart := time.Now()
 	writeJSON(w, lines)
@@ -282,20 +289,10 @@ func (app *App) getTranscriptHandler(w http.ResponseWriter, r *http.Request, cs 
 
 // observePastStreamAge records how old a stream was when its transcript was
 // fetched, so the retention window can be judged against how far back viewers
-// actually reach. It is best-effort bookkeeping: nothing here may fail the
-// request the caller is already serving. Nothing is recorded for the live
-// stream, an unknown stream, or a row predating activated_time (default 0),
-// since none of those carry a meaningful age.
-func (app *App) observePastStreamAge(ctx context.Context, cs *ChannelState, streamID string) {
-	lookupStart := time.Now()
-	stream, err := app.Store.GetStreamByID(ctx, cs.Key, streamID)
-	if err != nil {
-		slog.Warn("failed to look up stream for age metric", "key", cs.Key, "func", "observePastStreamAge", "streamID", streamID, "err", err)
-		return
-	}
-	metrics.RequestProcessingDuration.WithLabelValues("getTranscriptHandler", "stream_lookup", cs.Key).Observe(time.Since(lookupStart).Seconds())
-
-	if stream == nil || stream.IsLive || stream.ActivatedTime <= 0 {
+// actually reach. Nothing is recorded for the live stream or a row predating
+// activated_time (default 0), since neither carries a meaningful age.
+func observePastStreamAge(cs *ChannelState, stream *model.Stream) {
+	if stream.IsLive || stream.ActivatedTime <= 0 {
 		return
 	}
 
@@ -309,11 +306,19 @@ func (app *App) observePastStreamAge(ctx context.Context, cs *ChannelState, stre
 
 // postClipHandler merges a range of lines' raw media into a single clip,
 // converts it to the requested format, and uploads it to storage.
+//
+// It is public, so everything the caller controls is checked before any media
+// work starts, and the work itself runs as a clip job (see clip_jobs.go):
+// limited per address and process-wide, and shared by identical requests.
 func (app *App) postClipHandler(w http.ResponseWriter, r *http.Request, cs *ChannelState) {
 	observe := func(step string, since time.Time) {
 		metrics.MediaProcessingDuration.WithLabelValues(step, cs.Key).Observe(time.Since(since).Seconds())
 	}
 	processStartTime := time.Now()
+
+	if !app.allowClipRequest(w, r, kindClip) {
+		return
+	}
 
 	var req struct {
 		StreamID string `json:"stream_id"`
@@ -323,28 +328,14 @@ func (app *App) postClipHandler(w http.ResponseWriter, r *http.Request, cs *Chan
 	}
 
 	decodeStart := time.Now()
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "Invalid JSON body", http.StatusBadRequest)
-		metrics.Http400Errors.Inc()
+	if !decodeClipBody(w, r, &req) {
 		return
 	}
 	observe("decode_json", decodeStart)
 
 	if !isValidID(req.StreamID) {
-		http.Error(w, "Invalid stream ID", http.StatusBadRequest)
-		metrics.Http400Errors.Inc()
+		clipClientError(w, http.StatusBadRequest, "Invalid stream ID")
 		return
-	}
-
-	stream, err := app.Store.GetStreamByID(r.Context(), cs.Key, req.StreamID)
-	if err != nil {
-		http.Error(w, "Database error", http.StatusInternalServerError)
-		app.report500(r, err, "failed to get stream for clip", "key", cs.Key, "func", "postClipHandler")
-		return
-	}
-	mediaType := "none"
-	if stream != nil {
-		mediaType = stream.MediaType
 	}
 
 	start := req.Start
@@ -354,32 +345,39 @@ func (app *App) postClipHandler(w http.ResponseWriter, r *http.Request, cs *Chan
 	clipExt := ".m4a"
 	switch reqMediaType {
 	case "mp4":
-		if mediaType != "video" {
-			http.Error(w, "Video clipping is disabled for this stream", http.StatusMethodNotAllowed)
-			metrics.Http400Errors.Inc()
-			slog.Warn("cannot clip mp4. Media type is not 'video'", "key", cs.Key, "func", "postClipHandler", "mediaType", mediaType)
-			return
-		}
 		clipExt = ".mp4"
 	case "mp3":
 		clipExt = ".mp3"
 	case "m4a", "":
 		clipExt = ".m4a"
 	default:
-		http.Error(w, "Invalid media type", http.StatusBadRequest)
-		metrics.Http400Errors.Inc()
+		clipClientError(w, http.StatusBadRequest, "Invalid media type")
 		slog.Warn("invalid media type", "key", cs.Key, "func", "postClipHandler", "mediaType", reqMediaType)
 		return
 	}
 
 	if start < 0 || end < start || end-start >= app.MaxClipSize {
 		slog.Warn("invalid start or end id", "key", cs.Key, "func", "postClipHandler", "start", start, "end", end, "requestedClipSize", 1+end-start, "maxClipSize", app.MaxClipSize)
-		http.Error(w, "Invalid request", http.StatusBadRequest)
-		metrics.Http400Errors.Inc()
+		clipClientError(w, http.StatusBadRequest, "Invalid request")
 		return
 	}
 
-	uniqueID := shortuuid.New()
+	stream, err := app.Store.GetStreamByID(r.Context(), cs.Key, req.StreamID)
+	if err != nil {
+		http.Error(w, "Database error", http.StatusInternalServerError)
+		app.report500(r, err, "failed to get stream for clip", "key", cs.Key, "func", "postClipHandler")
+		return
+	}
+	if stream == nil {
+		clipClientError(w, http.StatusNotFound, "Stream not found")
+		slog.Warn("clip requested for an unknown stream", "key", cs.Key, "func", "postClipHandler", "streamID", req.StreamID)
+		return
+	}
+	if clipExt == ".mp4" && stream.MediaType != "video" {
+		clipClientError(w, http.StatusBadRequest, "Video clipping is disabled for this stream")
+		slog.Warn("cannot clip mp4. Media type is not 'video'", "key", cs.Key, "func", "postClipHandler", "mediaType", stream.MediaType)
+		return
+	}
 
 	dbGetStart := time.Now()
 	fileIDs, err := app.Store.GetFileIDsInRange(r.Context(), cs.Key, req.StreamID, start, end)
@@ -390,74 +388,110 @@ func (app *App) postClipHandler(w http.ResponseWriter, r *http.Request, cs *Chan
 	}
 	observe("db_get_files", dbGetStart)
 
-	// Check if all requested IDs were found
+	// Every line in the range needs media: a range past the last line, or
+	// one over lines whose media never arrived, has nothing to clip.
 	expectedCount := end - start + 1
 	if len(fileIDs) != expectedCount {
-		http.Error(w, "Missing media files for requested range", http.StatusInternalServerError)
-		app.report500(r, fmt.Errorf("expected %d file ids, got %d", expectedCount, len(fileIDs)), "missing file ids for clip", "key", cs.Key, "func", "postClipHandler")
+		clipClientError(w, http.StatusNotFound, "Some lines in this range have no media")
+		slog.Warn("missing media for clip range", "key", cs.Key, "func", "postClipHandler", "streamID", req.StreamID, "start", start, "end", end, "expected", expectedCount, "found", len(fileIDs))
 		return
 	}
 
+	release, ok := app.admitClipJob(w, r, kindClip)
+	if !ok {
+		return
+	}
+	defer release()
+	jobKey := fmt.Sprintf("clip|%s|%s|%d|%d|%s", cs.Key, req.StreamID, start, end, clipExt)
+	clipID, err, first := app.runClipJob(r.Context(), kindClip, jobKey, func(ctx context.Context) (string, error) {
+		return app.makeClip(ctx, cs, req.StreamID, fileIDs, clipExt)
+	})
+	if err != nil {
+		app.writeClipFailure(w, r, kindClip, err, first, "unable to create clip", "key", cs.Key, "func", "postClipHandler", "streamID", req.StreamID, "startID", start, "endID", end, "extension", clipExt)
+		return
+	}
+
+	if time.Since(processStartTime).Seconds() > 10 {
+		slog.Warn("slow clip processing time", "key", cs.Key, "func", "postClipHandler", "processingTimeMs", time.Since(processStartTime).Milliseconds(), "start", start, "end", end, "mediaType", reqMediaType)
+	}
+
+	writeJSON(w, map[string]string{
+		"status":  "success",
+		"clip_id": clipID,
+	})
+}
+
+// makeClip is the work of one clip job: merge the lines' raw chunks, convert
+// (or remux) the result into clipExt, and upload it under a fresh clip ID.
+// Scratch files live in app.ScratchDir and are removed on every path.
+func (app *App) makeClip(ctx context.Context, cs *ChannelState, streamID string, fileIDs []string, clipExt string) (string, error) {
+	observe := func(step string, since time.Time) {
+		metrics.MediaProcessingDuration.WithLabelValues(step, cs.Key).Observe(time.Since(since).Seconds())
+	}
+	uniqueID := shortuuid.New()
+
 	mergeAudioStart := time.Now()
-	mergedRawPath, err := media.MergeRawAudio(r.Context(), app.Storage, app.TempDir, cs.Key, req.StreamID, fileIDs, uniqueID)
+	mergedRawPath, err := media.MergeRawAudio(ctx, app.Storage, app.ScratchDir, cs.Key, streamID, fileIDs, uniqueID)
 	if err != nil {
 		// MergeRawAudio cleans up its own partial output on error.
-		http.Error(w, "Server error", http.StatusInternalServerError)
-		app.report500(r, err, "unable to merge raw audio", "key", cs.Key, "func", "postClipHandler", "startID", start, "endID", end)
-		return
+		if errors.Is(err, storage.ErrNotFound) {
+			// The DB still lists the line, but storage has dropped its chunk:
+			// the R2 lifecycle expires objects one by one, well before the
+			// stream itself is pruned.
+			return "", &clipError{status: http.StatusNotFound, msg: "The media for this range has expired", cause: err}
+		}
+		return "", fmt.Errorf("unable to merge raw audio: %w", err)
 	}
 	defer os.Remove(mergedRawPath)
 	observe("merge_audio", mergeAudioStart)
 
 	// Convert/remux to the requested container.
 	convertStart := time.Now()
-	tempMediaFile := filepath.Join(app.TempDir, uniqueID+clipExt)
+	tempMediaFile := filepath.Join(app.ScratchDir, uniqueID+clipExt)
+	defer os.Remove(tempMediaFile)
 	sidecarFile := ""
 
 	// Note: audio has to be recoded to m4a otherwise it will be broken. Video
 	// can be remuxed to a different container without compatibility issues.
-	if reqMediaType == "mp4" {
-		err = app.Media.Remux(mergedRawPath, tempMediaFile)
+	if clipExt == ".mp4" {
+		err = app.Media.Remux(ctx, mergedRawPath, tempMediaFile)
 		if err == nil {
 			// Generate a sidecar m4a so clients on slow connections can use
 			// the audio to clip while the video is still loading.
-			sidecarFile = filepath.Join(app.TempDir, uniqueID+".m4a")
-			if err := app.Media.Convert(mergedRawPath, sidecarFile); err != nil {
+			sidecarFile = filepath.Join(app.ScratchDir, uniqueID+".m4a")
+			defer os.Remove(sidecarFile)
+			if err := app.Media.Convert(ctx, mergedRawPath, sidecarFile); err != nil {
+				if ctx.Err() != nil {
+					return "", fmt.Errorf("unable to generate sidecar m4a: %w", err)
+				}
 				slog.Error("failed to generate sidecar m4a", "key", cs.Key, "err", err)
 				// Don't fail the entire request. The mp4 is still good.
-				os.Remove(sidecarFile)
 				sidecarFile = ""
-			} else {
-				defer os.Remove(sidecarFile)
 			}
 		}
 	} else {
-		err = app.Media.Convert(mergedRawPath, tempMediaFile)
+		err = app.Media.Convert(ctx, mergedRawPath, tempMediaFile)
 	}
 	if err != nil {
-		os.Remove(tempMediaFile)
-		http.Error(w, "Server error", http.StatusInternalServerError)
-		app.report500(r, err, "unable to convert raw media to new extension", "key", cs.Key, "func", "postClipHandler", "extension", clipExt)
-		return
+		return "", fmt.Errorf("unable to convert raw media to %s: %w", clipExt, err)
 	}
-	defer os.Remove(tempMediaFile)
 	observe("convert_remux", convertStart)
 
-	// Upload with a detached context so a client disconnect doesn't leave a
-	// half-written clip in storage.
-	uploadCtx := context.WithoutCancel(r.Context())
+	// Upload with a detached context so a caller leaving doesn't leave a
+	// half-written clip in storage, but keep the job's deadline so a hung
+	// upload cannot hold the job slot forever.
+	uploadCtx, cancel := detachedWithDeadline(ctx)
+	defer cancel()
 
 	uploadClipStart := time.Now()
-	if err := app.uploadFile(uploadCtx, storage.ClipKey(cs.Key, req.StreamID, uniqueID, clipExt), tempMediaFile); err != nil {
-		slog.Error("failed to upload clip", "key", cs.Key, "err", err)
-		http.Error(w, "Storage Error", http.StatusInternalServerError)
-		return
+	if err := app.uploadFile(uploadCtx, storage.ClipKey(cs.Key, streamID, uniqueID, clipExt), tempMediaFile); err != nil {
+		return "", fmt.Errorf("failed to upload clip: %w", err)
 	}
 	observe("upload_clip", uploadClipStart)
 
 	if sidecarFile != "" {
 		uploadSidecarStart := time.Now()
-		if err := app.uploadFile(uploadCtx, storage.ClipKey(cs.Key, req.StreamID, uniqueID, ".m4a"), sidecarFile); err != nil {
+		if err := app.uploadFile(uploadCtx, storage.ClipKey(cs.Key, streamID, uniqueID, ".m4a"), sidecarFile); err != nil {
 			slog.Error("failed to upload sidecar m4a", "key", cs.Key, "err", err)
 		}
 		observe("upload_sidecar", uploadSidecarStart)
@@ -471,22 +505,23 @@ func (app *App) postClipHandler(w http.ResponseWriter, r *http.Request, cs *Chan
 		metrics.TotalVideoClipped.WithLabelValues(cs.Key).Inc()
 		metrics.StreamVideoClipped.WithLabelValues(cs.Key).Inc()
 	}
-
-	if time.Since(processStartTime).Seconds() > 10 {
-		slog.Warn("slow clip processing time", "key", cs.Key, "func", "postClipHandler", "processingTimeMs", time.Since(processStartTime).Milliseconds(), "start", start, "end", end, "mediaType", reqMediaType)
-	}
-
-	writeJSON(w, map[string]string{
-		"status":  "success",
-		"clip_id": uniqueID,
-	})
+	return uniqueID, nil
 }
 
+// maxTrimSeconds bounds trim offsets. A clip is at most MaxClipSize lines, so
+// a day is far past any real one; the bound only stops absurd values from
+// reaching ffmpeg's command line, where they would surface as a server error.
+const maxTrimSeconds = 24 * 60 * 60
+
 // postTrimHandler cuts an existing clip down to a sub-range and uploads the
-// result as a new clip.
+// result as a new clip. Like clipping, the work runs as a clip job.
 func (app *App) postTrimHandler(w http.ResponseWriter, r *http.Request, cs *ChannelState) {
 	observe := func(step string, since time.Time) {
 		metrics.MediaProcessingDuration.WithLabelValues(step, cs.Key).Observe(time.Since(since).Seconds())
+	}
+
+	if !app.allowClipRequest(w, r, kindTrim) {
+		return
 	}
 
 	var trimReq struct {
@@ -498,87 +533,108 @@ func (app *App) postTrimHandler(w http.ResponseWriter, r *http.Request, cs *Chan
 	}
 
 	decodeStart := time.Now()
-	if err := json.NewDecoder(r.Body).Decode(&trimReq); err != nil {
-		http.Error(w, "Invalid JSON body", http.StatusBadRequest)
-		metrics.Http400Errors.Inc()
+	if !decodeClipBody(w, r, &trimReq) {
 		return
 	}
 	observe("decode_json", decodeStart)
 
 	start := trimReq.Start
 	end := trimReq.End
-	if start < 0 || end <= start {
-		http.Error(w, "Invalid start or end time", http.StatusBadRequest)
-		metrics.Http400Errors.Inc()
+	if start < 0 || end <= start || end > maxTrimSeconds {
+		clipClientError(w, http.StatusBadRequest, "Invalid start or end time")
 		return
 	}
 
 	if !slices.Contains([]string{"m4a", "mp3", "mp4"}, trimReq.FileFormat) {
-		http.Error(w, "Invalid file format", http.StatusBadRequest)
-		metrics.Http400Errors.Inc()
+		clipClientError(w, http.StatusBadRequest, "Invalid file format")
 		return
 	}
 
 	if !isValidID(trimReq.StreamID) || !isValidID(trimReq.ClipID) {
-		http.Error(w, "Invalid stream or clip ID", http.StatusBadRequest)
-		metrics.Http400Errors.Inc()
+		clipClientError(w, http.StatusBadRequest, "Invalid stream or clip ID")
 		return
 	}
 
+	release, ok := app.admitClipJob(w, r, kindTrim)
+	if !ok {
+		return
+	}
+	defer release()
+	jobKey := fmt.Sprintf("trim|%s|%s|%s|%s|%s|%s", cs.Key, trimReq.StreamID, trimReq.ClipID, trimReq.FileFormat,
+		strconv.FormatFloat(start, 'g', -1, 64), strconv.FormatFloat(end, 'g', -1, 64))
+	clipID, err, first := app.runClipJob(r.Context(), kindTrim, jobKey, func(ctx context.Context) (string, error) {
+		return app.makeTrim(ctx, cs, trimReq.StreamID, trimReq.ClipID, trimReq.FileFormat, start, end)
+	})
+	if err != nil {
+		app.writeClipFailure(w, r, kindTrim, err, first, "unable to trim clip", "key", cs.Key, "func", "postTrimHandler", "streamID", trimReq.StreamID, "clipID", trimReq.ClipID, "format", trimReq.FileFormat)
+		return
+	}
+
+	writeJSON(w, map[string]string{
+		"status":  "success",
+		"clip_id": clipID,
+	})
+}
+
+// makeTrim is the work of one trim job: download the source clip, cut it with
+// ffmpeg, and upload the result under a fresh clip ID. Scratch files live in
+// app.ScratchDir and are removed on every path.
+func (app *App) makeTrim(ctx context.Context, cs *ChannelState, streamID, sourceClipID, format string, start, end float64) (string, error) {
+	observe := func(step string, since time.Time) {
+		metrics.MediaProcessingDuration.WithLabelValues(step, cs.Key).Observe(time.Since(since).Seconds())
+	}
 	uniqueID := shortuuid.New()
-	sourceKey := storage.ClipKey(cs.Key, trimReq.StreamID, trimReq.ClipID, "."+trimReq.FileFormat)
+	sourceKey := storage.ClipKey(cs.Key, streamID, sourceClipID, "."+format)
 
 	// Download the source clip to a temp file.
 	downloadStart := time.Now()
-	tempSource := filepath.Join(app.TempDir, fmt.Sprintf("src_%s.%s", uniqueID, trimReq.FileFormat))
-	reader, err := app.Storage.Get(r.Context(), sourceKey)
+	reader, err := app.Storage.Get(ctx, sourceKey)
 	if err != nil {
-		slog.Error("failed to download source for trim", "key", sourceKey, "err", err)
-		http.Error(w, "Source file not found", http.StatusNotFound)
-		return
+		if errors.Is(err, storage.ErrNotFound) {
+			return "", &clipError{status: http.StatusNotFound, msg: "Source file not found", cause: err}
+		}
+		return "", fmt.Errorf("unable to download source for trim: %w", err)
 	}
 
+	tempSource := filepath.Join(app.ScratchDir, fmt.Sprintf("src_%s.%s", uniqueID, format))
+	defer os.Remove(tempSource)
 	outFile, err := os.Create(tempSource)
 	if err != nil {
 		reader.Close()
-		http.Error(w, "Server Error", http.StatusInternalServerError)
-		app.report500(r, err, "unable to create temp file for trim", "key", cs.Key, "func", "postTrimHandler")
-		return
+		return "", fmt.Errorf("unable to create temp file for trim: %w", err)
 	}
 	_, copyErr := io.Copy(outFile, reader)
 	reader.Close()
 	outFile.Close()
-	defer os.Remove(tempSource)
 	if copyErr != nil {
-		http.Error(w, "Server Error", http.StatusInternalServerError)
-		app.report500(r, copyErr, "unable to download source for trim", "key", cs.Key, "func", "postTrimHandler")
-		return
+		return "", fmt.Errorf("unable to download source for trim: %w", copyErr)
 	}
 	observe("download_source", downloadStart)
 
-	// Trim
+	// Trim. The output is removed even when ffmpeg fails partway: it may
+	// already have written part of the file.
 	trimStart := time.Now()
-	tempDest := filepath.Join(app.TempDir, fmt.Sprintf("trim_%s.%s", uniqueID, trimReq.FileFormat))
-	if err := app.Media.Trim(tempSource, tempDest, start, end); err != nil {
-		http.Error(w, "Trim failed", http.StatusInternalServerError)
-		slog.Error("ffmpeg trim failed", "err", err)
-		return
-	}
+	tempDest := filepath.Join(app.ScratchDir, fmt.Sprintf("trim_%s.%s", uniqueID, format))
 	defer os.Remove(tempDest)
+	if err := app.Media.Trim(ctx, tempSource, tempDest, start, end); err != nil {
+		return "", fmt.Errorf("ffmpeg trim failed: %w", err)
+	}
 	observe("trim_processing", trimStart)
 
-	// Upload with a detached context so a client disconnect doesn't leave a
-	// half-written clip in storage.
+	// Upload with a detached context so a caller leaving doesn't leave a
+	// half-written clip in storage, but keep the job's deadline so a hung
+	// upload cannot hold the job slot forever.
+	uploadCtx, cancel := detachedWithDeadline(ctx)
+	defer cancel()
+
 	uploadStart := time.Now()
-	destKey := storage.ClipKey(cs.Key, trimReq.StreamID, uniqueID, "."+trimReq.FileFormat)
-	if err := app.uploadFile(context.WithoutCancel(r.Context()), destKey, tempDest); err != nil {
-		http.Error(w, "Upload failed", http.StatusInternalServerError)
-		slog.Error("failed to upload trimmed clip", "err", err)
-		return
+	destKey := storage.ClipKey(cs.Key, streamID, uniqueID, "."+format)
+	if err := app.uploadFile(uploadCtx, destKey, tempDest); err != nil {
+		return "", fmt.Errorf("failed to upload trimmed clip: %w", err)
 	}
 	observe("upload_trim", uploadStart)
 
-	switch trimReq.FileFormat {
+	switch format {
 	case "m4a", "mp3":
 		metrics.TotalAudioTrimmed.WithLabelValues(cs.Key).Inc()
 		metrics.StreamAudioTrimmed.WithLabelValues(cs.Key).Inc()
@@ -586,9 +642,15 @@ func (app *App) postTrimHandler(w http.ResponseWriter, r *http.Request, cs *Chan
 		metrics.TotalVideoTrimmed.WithLabelValues(cs.Key).Inc()
 		metrics.StreamVideoTrimmed.WithLabelValues(cs.Key).Inc()
 	}
+	return uniqueID, nil
+}
 
-	writeJSON(w, map[string]string{
-		"status":  "success",
-		"clip_id": uniqueID,
-	})
+// detachedWithDeadline returns a context that ignores ctx's cancellation but
+// keeps its deadline, if it has one.
+func detachedWithDeadline(ctx context.Context) (context.Context, context.CancelFunc) {
+	detached := context.WithoutCancel(ctx)
+	if deadline, ok := ctx.Deadline(); ok {
+		return context.WithDeadline(detached, deadline)
+	}
+	return context.WithCancel(detached)
 }

@@ -287,11 +287,15 @@ func TestCallbackURLsUseTheConfiguredBase(t *testing.T) {
 	}
 	t.Cleanup(func() { d.Close() })
 
-	if got := d.twitchCallbackURL(); got != "https://example.test"+TwitchEventSubPath {
-		t.Errorf("twitch callback = %q", got)
+	if got := d.twitchCallbackBase(); got != "https://example.test"+TwitchEventSubPath {
+		t.Errorf("twitch callback base = %q", got)
 	}
-	if got := d.webSubCallbackURL(); got != "https://example.test"+YouTubeWebSubPath {
-		t.Errorf("websub callback = %q", got)
+	if got, want := d.twitchCallbackURL(), "https://example.test"+TwitchEventSubPath+
+		"?v="+eventSubKeyFingerprint("long-enough-secret"); got != want {
+		t.Errorf("twitch callback = %q, want %q", got, want)
+	}
+	if got := d.webSubCallbackBase(); got != "https://example.test"+YouTubeWebSubPath {
+		t.Errorf("websub callback base = %q", got)
 	}
 }
 
@@ -495,16 +499,16 @@ func TestCallbackURLsSurviveAPathPrefixedBase(t *testing.T) {
 	}
 	t.Cleanup(func() { d.Close() })
 
-	if got, want := d.twitchCallbackURL(), "https://api.duck-automata.com/live/livedetect/twitch/eventsub"; got != want {
+	if got, want := d.twitchCallbackBase(), "https://api.duck-automata.com/live/livedetect/twitch/eventsub"; got != want {
 		t.Errorf("twitch callback = %q, want %q", got, want)
 	}
-	if got, want := d.webSubCallbackURL(), "https://api.duck-automata.com/live/livedetect/youtube/websub"; got != want {
+	if got, want := d.webSubCallbackBase(), "https://api.duck-automata.com/live/livedetect/youtube/websub"; got != want {
 		t.Errorf("websub callback = %q, want %q", got, want)
 	}
-	// Subscription cleanup compares hosts, not full URLs, so a path prefix
-	// must not stop us recognising our own subscriptions.
-	if got := callbackHost(d.twitchCallbackURL()); got != "api.duck-automata.com" {
-		t.Errorf("callbackHost = %q, want the bare host", got)
+	// Subscription ownership is host and path, without the query, so the
+	// prefix is part of what makes a subscription ours.
+	if got, want := callbackOwner(d.twitchCallbackURL()), "api.duck-automata.com/live/livedetect/twitch/eventsub"; got != want {
+		t.Errorf("callbackOwner = %q, want %q", got, want)
 	}
 	if !d.EventSubEnabled() || !d.WebSubEnabled() {
 		t.Error("a path-prefixed base must not disable either push leg")

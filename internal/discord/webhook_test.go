@@ -1,11 +1,15 @@
 package discord
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -413,4 +417,108 @@ func TestNotifyLiveDetectAuditUnclaimed_PointsAtTheStatePoll(t *testing.T) {
 	var nilClient *Client
 	nilClient.NotifyLiveDetectAuditUnclaimed("beri", "x")
 	NewClient(config.DiscordConfig{}, "test", nil).NotifyLiveDetectAuditUnclaimed("beri", "x")
+}
+
+// lockedBuffer is a log sink safe for the goroutines Notify* posts from.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// captureLogs routes slog's default logger into a buffer for the rest of the
+// test. The package's tests do not run in parallel, so the swap cannot
+// disturb another test.
+func captureLogs(t *testing.T) *lockedBuffer {
+	t.Helper()
+	prev := slog.Default()
+	buf := &lockedBuffer{}
+	slog.SetDefault(slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return buf
+}
+
+// An operator webhook URL is a credential: whoever has it can post as the
+// operator's alerts, audit and detection feeds. A transport failure (net/http
+// quotes the whole URL in its error), a URL that does not parse, and an error
+// status must all be logged without the token, and still say which webhook it
+// was.
+func TestSendTo_NeverLogsTheWebhookToken(t *testing.T) {
+	const token = "SECRETtokenABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+	logs := captureLogs(t)
+
+	// Nothing listens here any more, so the post fails in the dial with a
+	// *url.Error that quotes the URL.
+	dead := httptest.NewServer(http.NotFoundHandler())
+	deadURL := dead.URL + "/api/webhooks/123456789012345678/" + token + "?thread_id=42"
+	dead.Close()
+	// A control character makes the URL unparseable; the parse error quotes it.
+	badURL := "https://discord.com/api/webhooks/123456789012345678/" + token + "\x7f"
+	// A live endpoint that refuses the post: the status is logged.
+	refusing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	t.Cleanup(refusing.Close)
+	refusingURL := refusing.URL + "/api/webhooks/123456789012345678/" + token
+
+	c := NewClient(config.DiscordConfig{}, "test", nil)
+	for _, u := range []string{deadURL, badURL, refusingURL} {
+		c.sendTo(u, map[string]any{"content": "hello"})
+	}
+
+	out := logs.String()
+	if strings.Contains(out, token) {
+		t.Fatalf("the webhook token reached the log:\n%s", out)
+	}
+	for _, want := range []string{
+		"failed to send discord notification",
+		"failed to create discord request",
+		"discord webhook returned error",
+		"/api/webhooks/123456789012345678/••••",
+		"(unparseable webhook URL)",
+		"connect", // the cause survives the scrub: "connect: connection refused"
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("log is missing %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestMaskWebhookURL(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"https://discord.com/api/webhooks/123456/tok-en_ABC", "https://discord.com/api/webhooks/123456/••••"},
+		{" https://ptb.discord.com/api/v10/webhooks/42/tok?thread_id=7 ", "https://ptb.discord.com/api/webhooks/42/••••"},
+		{"https://user:pass@hooks.example.com/services/T0/B0/secret", "https://hooks.example.com/…"},
+		{"https://discord.com/api/webhooks/1/tok\x7f", "(unparseable webhook URL)"},
+		{"not a url", "(unparseable webhook URL)"},
+	}
+	for _, c := range cases {
+		if got := maskWebhookURL(c.in); got != c.want {
+			t.Errorf("maskWebhookURL(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+	// A wrapped error keeps its cause and loses the URL, however it is spelled.
+	raw := "https://discord.com/api/webhooks/123/TOKEN"
+	err := scrubRequestError(&url.Error{Op: "Post", URL: raw, Err: errors.New("dial tcp: lookup discord.com: no such host")}, raw)
+	if got := err.Error(); got != "dial tcp: lookup discord.com: no such host" {
+		t.Errorf("scrubbed *url.Error = %q", got)
+	}
+	err = scrubRequestError(errors.New(`something about "`+raw+`" and /api/webhooks/123/TOKEN`), raw)
+	if strings.Contains(err.Error(), "TOKEN") {
+		t.Errorf("a bare copy of the URL survived: %q", err)
+	}
+	if scrubRequestError(nil, raw) != nil {
+		t.Error("a nil error must stay nil")
+	}
 }

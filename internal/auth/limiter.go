@@ -64,11 +64,12 @@ func (l *Limiter) Allow(key string) (ok bool, retryAfter time.Duration) {
 	return true, 0
 }
 
-// Account lockout after repeated wrong passwords: the first few failures are
-// free (people mistype), then each further one doubles the wait, capped at an
-// hour. Combined with the per-address limiter this makes an online guess
-// worth a few tries an hour per account, whatever the attacker's address
-// pool - while a locked-out owner is never locked out for long.
+// Lockout after repeated wrong passwords from one address: the first few
+// failures are free (people mistype), then each further one doubles the wait,
+// capped at an hour. That holds one address to a few guesses an hour at a
+// username, and a locked-out owner is never locked out for long. It does not
+// bound an attacker with many addresses - each starts with its own free
+// failures - which is what the account-wide AccountThrottle is for.
 const (
 	LockoutFreeFailures = 5
 	lockoutBase         = time.Minute

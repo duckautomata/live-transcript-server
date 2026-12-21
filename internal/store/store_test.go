@@ -26,6 +26,15 @@ func newTestStore(t *testing.T) *Store {
 	return s
 }
 
+// mustCreateStream inserts a stream row, which InsertNextLine requires before
+// it accepts lines for the stream.
+func mustCreateStream(t *testing.T, s *Store, channelID, streamID string) {
+	t.Helper()
+	if err := s.UpsertStream(context.Background(), &model.Stream{ChannelID: channelID, StreamID: streamID, StreamTitle: streamID, IsLive: true}); err != nil {
+		t.Fatalf("UpsertStream(%s/%s) failed: %v", channelID, streamID, err)
+	}
+}
+
 func TestStore_GetLastLine(t *testing.T) {
 	s := newTestStore(t)
 
@@ -194,6 +203,7 @@ func TestStore_TranscriptOperations(t *testing.T) {
 	}
 
 	// 1. InsertNextLine
+	mustCreateStream(t, s, channelID, "test-stream")
 	line0 := model.Line{ID: 0, Timestamp: 100, Segments: json.RawMessage(`[{"text": "Hello"}]`)}
 	if err := s.InsertNextLine(ctx, channelID, "test-stream", line0); err != nil {
 		t.Fatalf("InsertNextLine failed: %v", err)
@@ -254,6 +264,8 @@ func TestStore_InsertNextLine(t *testing.T) {
 	ctx := context.Background()
 	channelID := "test-insert-next"
 	streamID := "s1"
+	mustCreateStream(t, s, channelID, streamID)
+	mustCreateStream(t, s, channelID, "empty-stream")
 
 	// First line into an empty transcript must have ID 0.
 	if err := s.InsertNextLine(ctx, channelID, streamID, model.Line{ID: 0, Timestamp: 100, Segments: json.RawMessage(`[]`)}); err != nil {
@@ -290,6 +302,44 @@ func TestStore_InsertNextLine(t *testing.T) {
 	}
 	if lastID != 1 {
 		t.Errorf("expected last ID 1, got %d", lastID)
+	}
+}
+
+// A line for a stream that has no row - its activation never landed, or the
+// stream was deleted - must be refused rather than stored as an orphan that
+// the orphaned-transcript cleanup later deletes.
+func TestStore_InsertNextLineRequiresStream(t *testing.T) {
+	s := newTestStore(t)
+
+	ctx := context.Background()
+	channelID := "test-insert-missing"
+
+	err := s.InsertNextLine(ctx, channelID, "ghost", model.Line{ID: 0, Timestamp: 100, Segments: json.RawMessage(`[]`)})
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for a missing stream, got %v", err)
+	}
+	if errors.Is(err, ErrOutOfSync) {
+		t.Fatalf("a missing stream must be distinguishable from an out-of-sync line, got %v", err)
+	}
+	lines, err := s.GetTranscript(ctx, channelID, "ghost")
+	if err != nil {
+		t.Fatalf("GetTranscript failed: %v", err)
+	}
+	if len(lines) != 0 {
+		t.Fatalf("expected no lines stored for a missing stream, got %d", len(lines))
+	}
+
+	// A stream of the same ID on another channel does not count.
+	mustCreateStream(t, s, "other-channel", "ghost")
+	err = s.InsertNextLine(ctx, channelID, "ghost", model.Line{ID: 0, Timestamp: 100, Segments: json.RawMessage(`[]`)})
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound when only another channel has the stream, got %v", err)
+	}
+
+	// Once the stream exists, the same line is accepted.
+	mustCreateStream(t, s, channelID, "ghost")
+	if err := s.InsertNextLine(ctx, channelID, "ghost", model.Line{ID: 0, Timestamp: 100, Segments: json.RawMessage(`[]`)}); err != nil {
+		t.Fatalf("InsertNextLine after creating the stream failed: %v", err)
 	}
 }
 
@@ -364,6 +414,7 @@ func TestStore_SetMediaAvailable(t *testing.T) {
 	}
 
 	// Happy path.
+	mustCreateStream(t, s, channelID, streamID)
 	if err := s.InsertNextLine(ctx, channelID, streamID, model.Line{ID: 0, Timestamp: 100, Segments: json.RawMessage(`[]`)}); err != nil {
 		t.Fatalf("InsertNextLine failed: %v", err)
 	}

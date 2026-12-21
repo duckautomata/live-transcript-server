@@ -550,6 +550,7 @@ func TestNotificationsGetReturnsVocabularyAndEmptyLists(t *testing.T) {
 	wantLimits := NotificationLimits{
 		Name: 80, Content: 2000, EmbedTitle: 256, EmbedDescription: 4096, EmbedFooter: 2048,
 		Webhooks: 10, CooldownSeconds: 7 * 24 * 60 * 60, EventsPerChannel: maxEventsPerUserPerChannel,
+		DescriptionUses: 3,
 	}
 	if resp.Limits != wantLimits {
 		t.Errorf("limits = %+v, want %+v", resp.Limits, wantLimits)

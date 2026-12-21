@@ -15,7 +15,6 @@ import (
 
 	"live-transcript-server/internal/discord"
 	"live-transcript-server/internal/livedetect"
-	"live-transcript-server/internal/metrics"
 	"live-transcript-server/internal/model"
 	"live-transcript-server/internal/store"
 	"live-transcript-server/internal/ws"
@@ -78,7 +77,6 @@ func (app *App) getAdminInfoHandler(w http.ResponseWriter, r *http.Request, cs *
 	worker, err := app.Store.GetWorkerStatusByKey(ctx, cs.Key)
 	if err != nil {
 		http.Error(w, "Database error", http.StatusInternalServerError)
-		metrics.Http500Errors.Inc()
 		slog.Error("failed to get worker status", "key", cs.Key, "func", "getAdminInfoHandler", "err", err)
 		return
 	}
@@ -90,7 +88,6 @@ func (app *App) getAdminInfoHandler(w http.ResponseWriter, r *http.Request, cs *
 	streams, err := app.Store.GetAllStreams(ctx, cs.Key)
 	if err != nil {
 		http.Error(w, "Database error", http.StatusInternalServerError)
-		metrics.Http500Errors.Inc()
 		slog.Error("failed to get streams", "key", cs.Key, "func", "getAdminInfoHandler", "err", err)
 		return
 	}
@@ -101,7 +98,6 @@ func (app *App) getAdminInfoHandler(w http.ResponseWriter, r *http.Request, cs *
 	incoming, err := app.Store.GetIncomingStreams(ctx, cs.Key)
 	if err != nil {
 		http.Error(w, "Database error", http.StatusInternalServerError)
-		metrics.Http500Errors.Inc()
 		slog.Error("failed to get incoming streams", "key", cs.Key, "func", "getAdminInfoHandler", "err", err)
 		return
 	}
@@ -112,7 +108,6 @@ func (app *App) getAdminInfoHandler(w http.ResponseWriter, r *http.Request, cs *
 	restartAt, err := app.Store.GetRestartRequest(ctx, cs.Key)
 	if err != nil {
 		http.Error(w, "Database error", http.StatusInternalServerError)
-		metrics.Http500Errors.Inc()
 		slog.Error("failed to get restart request", "key", cs.Key, "func", "getAdminInfoHandler", "err", err)
 		return
 	}
@@ -152,24 +147,20 @@ func (app *App) postAdminIncomingHandler(w http.ResponseWriter, r *http.Request,
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		http.Error(w, "Invalid JSON body", http.StatusBadRequest)
-		metrics.Http400Errors.Inc()
 		return
 	}
 	url := strings.TrimSpace(body.URL)
 	if url == "" {
 		http.Error(w, "url is required", http.StatusBadRequest)
-		metrics.Http400Errors.Inc()
 		return
 	}
 	if !strings.HasPrefix(url, "http://") && !strings.HasPrefix(url, "https://") {
 		http.Error(w, "url must start with http:// or https://", http.StatusBadRequest)
-		metrics.Http400Errors.Inc()
 		return
 	}
 
 	if err := app.Store.UpsertIncomingStream(r.Context(), cs.Key, url, time.Now().Unix()); err != nil {
 		http.Error(w, "Database error", http.StatusInternalServerError)
-		metrics.Http500Errors.Inc()
 		slog.Error("failed to upsert incoming stream", "key", cs.Key, "func", "postAdminIncomingHandler", "err", err)
 		return
 	}
@@ -186,14 +177,12 @@ func (app *App) deleteAdminIncomingHandler(w http.ResponseWriter, r *http.Reques
 	url := r.URL.Query().Get("url")
 	if url == "" {
 		http.Error(w, "Missing required parameter: url", http.StatusBadRequest)
-		metrics.Http400Errors.Inc()
 		return
 	}
 
 	rowsAffected, err := app.Store.DeleteIncomingStream(r.Context(), cs.Key, url)
 	if err != nil {
 		http.Error(w, "Database error", http.StatusInternalServerError)
-		metrics.Http500Errors.Inc()
 		slog.Error("failed to delete incoming stream", "key", cs.Key, "func", "deleteAdminIncomingHandler", "err", err)
 		return
 	}
@@ -214,7 +203,6 @@ func (app *App) postAdminRestartHandler(w http.ResponseWriter, r *http.Request, 
 	now := time.Now().Unix()
 	if err := app.Store.UpsertRestartRequest(r.Context(), cs.Key, now); err != nil {
 		http.Error(w, "Database error", http.StatusInternalServerError)
-		metrics.Http500Errors.Inc()
 		slog.Error("failed to set restart request", "key", cs.Key, "func", "postAdminRestartHandler", "err", err)
 		return
 	}
@@ -233,7 +221,6 @@ func (app *App) deleteAdminRestartHandler(w http.ResponseWriter, r *http.Request
 	rowsAffected, err := app.Store.DeleteRestartRequest(r.Context(), cs.Key)
 	if err != nil {
 		http.Error(w, "Database error", http.StatusInternalServerError)
-		metrics.Http500Errors.Inc()
 		slog.Error("failed to clear restart request", "key", cs.Key, "func", "deleteAdminRestartHandler", "err", err)
 		return
 	}
@@ -256,7 +243,6 @@ func (app *App) deleteAdminStreamHandler(w http.ResponseWriter, r *http.Request,
 	streamID := r.PathValue("streamID")
 	if !isValidID(streamID) {
 		http.Error(w, "invalid stream id", http.StatusBadRequest)
-		metrics.Http400Errors.Inc()
 		return
 	}
 	deleteMedia := r.URL.Query().Get("media") == "true"
@@ -264,7 +250,6 @@ func (app *App) deleteAdminStreamHandler(w http.ResponseWriter, r *http.Request,
 	stream, err := app.Store.GetStreamByID(r.Context(), cs.Key, streamID)
 	if err != nil {
 		http.Error(w, "Database error", http.StatusInternalServerError)
-		metrics.Http500Errors.Inc()
 		slog.Error("failed to look up stream", "key", cs.Key, "func", "deleteAdminStreamHandler", "streamID", streamID, "err", err)
 		return
 	}
@@ -282,7 +267,6 @@ func (app *App) deleteAdminStreamHandler(w http.ResponseWriter, r *http.Request,
 
 	if err := app.removeStream(r.Context(), cs, stream, deleteMedia); err != nil {
 		http.Error(w, "Database error", http.StatusInternalServerError)
-		metrics.Http500Errors.Inc()
 		slog.Error("failed to remove stream", "key", cs.Key, "func", "deleteAdminStreamHandler", "streamID", streamID, "err", err)
 		return
 	}
@@ -311,7 +295,7 @@ const startTimeFutureGrace = 24 * time.Hour
 const maxStreamTitleLength = 300
 
 // editableMediaTypes are the media types the rest of the server understands:
-// "video" enables mp4 clipping and mp4 VOD renders, "audio" is audio-only, and
+// "video" enables mp4 clipping, "audio" is audio-only, and
 // "none" means no media was captured at all. Anything else would leave the
 // stream in a state no code path handles.
 var editableMediaTypes = []string{"audio", "video", "none"}
@@ -333,7 +317,6 @@ func (app *App) postAdminStreamHandler(w http.ResponseWriter, r *http.Request, c
 	streamID := r.PathValue("streamID")
 	if !isValidID(streamID) {
 		http.Error(w, "invalid stream id", http.StatusBadRequest)
-		metrics.Http400Errors.Inc()
 		return
 	}
 
@@ -346,7 +329,6 @@ func (app *App) postAdminStreamHandler(w http.ResponseWriter, r *http.Request, c
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		http.Error(w, "Invalid JSON body", http.StatusBadRequest)
-		metrics.Http400Errors.Inc()
 		return
 	}
 
@@ -356,7 +338,6 @@ func (app *App) postAdminStreamHandler(w http.ResponseWriter, r *http.Request, c
 		title := strings.TrimSpace(*body.StreamTitle)
 		if len(title) > maxStreamTitleLength {
 			http.Error(w, fmt.Sprintf("streamTitle must be at most %d characters.", maxStreamTitleLength), http.StatusBadRequest)
-			metrics.Http400Errors.Inc()
 			return
 		}
 		update.StreamTitle = &title
@@ -366,7 +347,6 @@ func (app *App) postAdminStreamHandler(w http.ResponseWriter, r *http.Request, c
 		latest := time.Now().Add(startTimeFutureGrace).Unix()
 		if *body.StartTime < startTimeFloor || *body.StartTime > latest {
 			http.Error(w, "startTime must be a unix timestamp in seconds, no earlier than 2000-01-01 and no more than a day in the future.", http.StatusBadRequest)
-			metrics.Http400Errors.Inc()
 			slog.Warn("rejected out-of-range start time", "key", cs.Key, "func", "postAdminStreamHandler", "streamID", streamID, "startTime", *body.StartTime)
 			return
 		}
@@ -377,7 +357,6 @@ func (app *App) postAdminStreamHandler(w http.ResponseWriter, r *http.Request, c
 	if body.MediaType != nil {
 		if !slices.Contains(editableMediaTypes, *body.MediaType) {
 			http.Error(w, "mediaType must be one of: audio, video, none.", http.StatusBadRequest)
-			metrics.Http400Errors.Inc()
 			return
 		}
 		update.MediaType = body.MediaType
@@ -385,43 +364,19 @@ func (app *App) postAdminStreamHandler(w http.ResponseWriter, r *http.Request, c
 
 	if update.IsEmpty() {
 		http.Error(w, "No fields to update. Send at least one of streamTitle, startTime, mediaType.", http.StatusBadRequest)
-		metrics.Http400Errors.Inc()
 		return
 	}
 
-	before, err := app.Store.GetStreamByID(r.Context(), cs.Key, streamID)
-	if err != nil {
-		http.Error(w, "Database error", http.StatusInternalServerError)
-		metrics.Http500Errors.Inc()
-		slog.Error("failed to look up stream", "key", cs.Key, "func", "postAdminStreamHandler", "streamID", streamID, "err", err)
-		return
-	}
-	if before == nil {
-		http.Error(w, "stream not found", http.StatusNotFound)
-		return
-	}
-
-	err = app.Store.UpdateStream(r.Context(), cs.Key, streamID, update)
-	if errors.Is(err, store.ErrNotFound) {
+	before, after, err := app.editStream(r.Context(), cs, streamID, update)
+	if errors.Is(err, store.ErrNotFound) || (err == nil && before == nil) {
 		http.Error(w, "stream not found", http.StatusNotFound)
 		return
 	}
 	if err != nil {
 		http.Error(w, "Database error", http.StatusInternalServerError)
-		metrics.Http500Errors.Inc()
-		slog.Error("failed to update stream", "key", cs.Key, "func", "postAdminStreamHandler", "streamID", streamID, "err", err)
+		slog.Error("failed to edit stream", "key", cs.Key, "func", "postAdminStreamHandler", "streamID", streamID, "err", err)
 		return
 	}
-
-	// Re-read rather than assume: the row is the truth about what the edit did.
-	after, err := app.Store.GetStreamByID(r.Context(), cs.Key, streamID)
-	if err != nil || after == nil {
-		// The edit itself succeeded, so this is only a reporting problem.
-		slog.Error("failed to re-read stream after update", "key", cs.Key, "func", "postAdminStreamHandler", "streamID", streamID, "err", err)
-		after = before
-	}
-
-	app.announceStreamEdit(r.Context(), cs, before, after)
 
 	app.bumpAdminChange(cs.Key)
 	changes := describeStreamChanges(before, after)
@@ -437,11 +392,41 @@ func (app *App) postAdminStreamHandler(w http.ResponseWriter, r *http.Request, c
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// editStream applies an admin edit to a stream and announces it, in feed order
+// (see channelFeed). It returns the stream as it was and as it is after the
+// edit; before is nil, with no error, when there is no such stream.
+func (app *App) editStream(ctx context.Context, cs *ChannelState, streamID string, update store.StreamUpdate) (before, after *model.Stream, err error) {
+	cs.lockFeed()
+	defer cs.unlockFeed()
+
+	before, err = app.Store.GetStreamByID(ctx, cs.Key, streamID)
+	if err != nil {
+		return nil, nil, fmt.Errorf("look up stream: %w", err)
+	}
+	if before == nil {
+		return nil, nil, nil
+	}
+	if err := app.Store.UpdateStream(ctx, cs.Key, streamID, update); err != nil {
+		return nil, nil, fmt.Errorf("update stream: %w", err)
+	}
+
+	// Re-read rather than assume: the row is the truth about what the edit did.
+	after, err = app.Store.GetStreamByID(ctx, cs.Key, streamID)
+	if err != nil || after == nil {
+		// The edit itself succeeded, so this is only a reporting problem.
+		slog.Error("failed to re-read stream after update", "key", cs.Key, "func", "editStream", "streamID", streamID, "err", err)
+		after = before
+	}
+
+	app.announceStreamEdit(ctx, cs, after)
+	return before, after, nil
+}
+
 // announceStreamEdit tells connected clients about an edit: an updatedStream
 // event carrying the stream's full new state, then a refreshed past-stream
 // list, which is what an already-connected viewer's list of ended streams is
-// built from.
-func (app *App) announceStreamEdit(ctx context.Context, cs *ChannelState, before, after *model.Stream) {
+// built from. The caller holds the feed lock (see channelFeed).
+func (app *App) announceStreamEdit(ctx context.Context, cs *ChannelState, after *model.Stream) {
 	cs.Hub.Broadcast(ws.Message{
 		Event: ws.EventUpdatedStream,
 		Data: ws.EventUpdatedStreamData{
@@ -453,27 +438,11 @@ func (app *App) announceStreamEdit(ctx context.Context, cs *ChannelState, before
 		},
 	})
 
-	app.syncActivationMetric(cs.Key, before, after)
+	// A live stream's activation series carries its title and start time,
+	// so an edit moves it (the channel's one series is replaced, never
+	// duplicated under the old title).
+	publishActiveStream(cs.Key, after)
 	app.broadcastPastStreams(ctx, cs)
-}
-
-// syncActivationMetric keeps the activation gauge in step with an edit. The
-// series exists only while a stream is live, is labeled with its title, and
-// carries the start time as its value - so a retitle has to move it rather
-// than leave a second series behind under the old name, and a corrected start
-// time has to be written through.
-func (app *App) syncActivationMetric(channelKey string, before, after *model.Stream) {
-	if !after.IsLive {
-		return
-	}
-	if before.StreamTitle != after.StreamTitle {
-		metrics.ActivatedStreams.DeleteLabelValues(channelKey, before.StreamID, before.StreamTitle)
-	}
-	startTime, err := strconv.ParseInt(after.StartTime, 10, 64)
-	if err != nil {
-		return
-	}
-	metrics.ActivatedStreams.WithLabelValues(channelKey, after.StreamID, after.StreamTitle).Set(float64(startTime))
 }
 
 // streamChange is one field an edit altered, rendered for the audit trail.
@@ -528,7 +497,6 @@ func (app *App) postAdminStopHandler(w http.ResponseWriter, r *http.Request, cs 
 	cleared, err := app.Store.ClearIncomingStreams(ctx, cs.Key)
 	if err != nil {
 		http.Error(w, "Database error", http.StatusInternalServerError)
-		metrics.Http500Errors.Inc()
 		slog.Error("failed to clear incoming queue", "key", cs.Key, "func", "postAdminStopHandler", "err", err)
 		return
 	}
@@ -536,7 +504,6 @@ func (app *App) postAdminStopHandler(w http.ResponseWriter, r *http.Request, cs 
 	now := time.Now().Unix()
 	if err := app.Store.UpsertRestartRequest(ctx, cs.Key, now); err != nil {
 		http.Error(w, "Database error", http.StatusInternalServerError)
-		metrics.Http500Errors.Inc()
 		slog.Error("failed to set restart request", "key", cs.Key, "func", "postAdminStopHandler", "err", err)
 		return
 	}
@@ -562,7 +529,6 @@ func (app *App) getAdminMembershipHandler(w http.ResponseWriter, r *http.Request
 	keys, err := app.Archive.ListKeys(r.Context(), cs.MembersName)
 	if err != nil {
 		http.Error(w, "Archive server error", http.StatusBadGateway)
-		metrics.Http500Errors.Inc()
 		slog.Error("failed to list membership keys", "key", cs.Key, "membersName", cs.MembersName, "func", "getAdminMembershipHandler", "err", err)
 		return
 	}
@@ -581,7 +547,6 @@ func (app *App) postAdminMembershipHandler(w http.ResponseWriter, r *http.Reques
 	key, err := app.Archive.CreateKey(r.Context(), cs.MembersName)
 	if err != nil {
 		http.Error(w, "Archive server error", http.StatusBadGateway)
-		metrics.Http500Errors.Inc()
 		slog.Error("failed to create membership key", "key", cs.Key, "membersName", cs.MembersName, "func", "postAdminMembershipHandler", "err", err)
 		return
 	}
@@ -606,7 +571,6 @@ func (app *App) deleteAdminMembershipHandler(w http.ResponseWriter, r *http.Requ
 
 	if err := app.Archive.DeleteKeys(r.Context(), cs.MembersName); err != nil {
 		http.Error(w, "Archive server error", http.StatusBadGateway)
-		metrics.Http500Errors.Inc()
 		slog.Error("failed to delete membership keys", "key", cs.Key, "membersName", cs.MembersName, "func", "deleteAdminMembershipHandler", "err", err)
 		return
 	}

@@ -109,20 +109,36 @@ func (s *Store) DeleteStreamCascade(ctx context.Context, channelID string, strea
 	return tx.Commit()
 }
 
-// UpsertStream inserts or updates the stream data.
+// The bits of streams.edited_fields: which of a stream's details an admin has
+// edited (UpdateStream). The worker's copy of the stream never learns of an
+// edit, so UpsertStream - the worker's activate and /sync - leaves an edited
+// field as the admin set it rather than revert it to what the worker first
+// saw.
+const (
+	editedTitle     = 1 << 0
+	editedStartTime = 1 << 1
+	editedMediaType = 1 << 2
+)
+
+// UpsertStream inserts or updates the stream data, and fills st in from the
+// row as stored: an existing row keeps its activated_time and any details an
+// admin edited (see editedTitle), so what was written can differ from what
+// was asked.
 func (s *Store) UpsertStream(ctx context.Context, st *model.Stream) error {
 	// Since PK is (channel_id, stream_id), this upsert works for specific streams
 	// We do NOT update activated_time on conflict, to preserve the original activation time.
-	_, err := s.db.ExecContext(ctx, `
+	row := s.db.QueryRowContext(ctx, `
 	INSERT INTO streams (channel_id, stream_id, stream_title, start_time, is_live, media_type, activated_time)
 	VALUES (?, ?, ?, ?, ?, ?, ?)
 	ON CONFLICT(channel_id, stream_id) DO UPDATE SET
-		stream_title = excluded.stream_title,
-		start_time = excluded.start_time,
+		stream_title = CASE WHEN streams.edited_fields & ? THEN streams.stream_title ELSE excluded.stream_title END,
+		start_time = CASE WHEN streams.edited_fields & ? THEN streams.start_time ELSE excluded.start_time END,
 		is_live = excluded.is_live,
-		media_type = excluded.media_type;
-	`, st.ChannelID, st.StreamID, st.StreamTitle, st.StartTime, st.IsLive, st.MediaType, st.ActivatedTime)
-	return err
+		media_type = CASE WHEN streams.edited_fields & ? THEN streams.media_type ELSE excluded.media_type END
+	RETURNING stream_title, start_time, is_live, media_type, activated_time;
+	`, st.ChannelID, st.StreamID, st.StreamTitle, st.StartTime, st.IsLive, st.MediaType, st.ActivatedTime,
+		editedTitle, editedStartTime, editedMediaType)
+	return row.Scan(&st.StreamTitle, &st.StartTime, &st.IsLive, &st.MediaType, &st.ActivatedTime)
 }
 
 // StreamUpdate is a partial edit of a stream's details: a nil field is left as
@@ -140,9 +156,10 @@ func (u StreamUpdate) IsEmpty() bool {
 	return u.StreamTitle == nil && u.StartTime == nil && u.MediaType == nil
 }
 
-// UpdateStream applies a partial edit to a stream's details. Returns an error
-// wrapping ErrNotFound when the stream does not exist, and ErrNoUpdate when
-// the update carries no fields.
+// UpdateStream applies a partial edit to a stream's details, and marks each
+// field it sets as edited so the worker's later upserts keep it (see
+// editedTitle). Returns an error wrapping ErrNotFound when the stream does not
+// exist, and ErrNoUpdate when the update carries no fields.
 func (s *Store) UpdateStream(ctx context.Context, channelID string, streamID string, update StreamUpdate) error {
 	if update.IsEmpty() {
 		return ErrNoUpdate
@@ -151,19 +168,24 @@ func (s *Store) UpdateStream(ctx context.Context, channelID string, streamID str
 	// Column names are literals from this function; only values are bound.
 	var sets []string
 	var args []any
+	edited := 0
 	if update.StreamTitle != nil {
 		sets = append(sets, "stream_title = ?")
 		args = append(args, *update.StreamTitle)
+		edited |= editedTitle
 	}
 	if update.StartTime != nil {
 		sets = append(sets, "start_time = ?")
 		args = append(args, *update.StartTime)
+		edited |= editedStartTime
 	}
 	if update.MediaType != nil {
 		sets = append(sets, "media_type = ?")
 		args = append(args, *update.MediaType)
+		edited |= editedMediaType
 	}
-	args = append(args, channelID, streamID)
+	sets = append(sets, "edited_fields = edited_fields | ?")
+	args = append(args, edited, channelID, streamID)
 
 	result, err := s.db.ExecContext(ctx, "UPDATE streams SET "+strings.Join(sets, ", ")+" WHERE channel_id = ? AND stream_id = ?", args...)
 	if err != nil {

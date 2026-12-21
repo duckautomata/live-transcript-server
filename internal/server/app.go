@@ -43,6 +43,14 @@ type ChannelState struct {
 	NumPastStreams  int
 	Hub             *ws.Hub
 
+	// feed orders the writes viewers are told about against new viewers'
+	// syncs, and holds the sync they share. See channelFeed.
+	feed channelFeed
+	// syncMetrics are the channel's lt_ws_sync_* series, resolved once.
+	syncMetrics metrics.WSSync
+	// capLogged rate-limits the log line for viewers refused at MaxConn.
+	capLogged logLimiter
+
 	// AdminChangeCounter versions the admin-visible state of the channel for
 	// the GET /{channel}/admin/poll long poll. Bumped (via bumpAdminChange)
 	// on incoming/restart/stream changes; seeded from the clock so a client
@@ -103,9 +111,21 @@ type App struct {
 	MaxConn            int
 	MaxClipSize        int
 	TempDir            string
-	// Vods tracks in-flight full-VOD builds so concurrent admin requests for
-	// the same stream collapse into a single build. See vod.go.
-	Vods *vodRegistry
+	// ScratchDir holds every scratch file a request makes on its way to
+	// storage (clip and trim work, worker media conversions). Init empties
+	// it, so a crash or a restart mid-ffmpeg leaks nothing past the next
+	// start. See scratchDirName.
+	ScratchDir string
+	// clipLimits bounds the public clip and trim endpoints (clip_jobs.go).
+	clipLimits clipLimits
+	// mediaCommitTimeout bounds a /media request's detached uploads and
+	// commit: defaultMediaCommitTimeout, a field so tests can shorten it.
+	mediaCommitTimeout time.Duration
+	// reported500 counts the faults report500 has alerted on. lt_500_errors
+	// counts 5xx responses, so a fault shared by several requests (one clip
+	// job, many callers) adds one per response there; tests read this to
+	// check such a fault is still alerted on once.
+	reported500 atomic.Int64
 
 	IncomingStreamTTL time.Duration
 	Version           string
@@ -158,21 +178,23 @@ func NewApp(cfg config.Config, st *store.Store, tempDir, version, buildTime stri
 			EnableCompression: true,
 			CheckOrigin:       func(r *http.Request) bool { return true },
 		},
-		Notifier:          notify.New(),
-		Channels:          make(map[string]*ChannelState),
-		Vods:              newVodRegistry(),
-		MaxConn:           10_000, // through testing, assuming a steady flow of connections, 10k connections will use 200 millicores
-		MaxClipSize:       40,
-		TempDir:           tempDir,
-		IncomingStreamTTL: time.Duration(ttlMinutes) * time.Minute,
-		Version:           version,
-		BuildTime:         buildTime,
-		QueueIncoming:     cfg.LiveDetect.QueueIncoming,
-		QueueMembersOnly:  cfg.LiveDetect.QueueMembersOnly,
-		Accounts:          cfg.Accounts,
-		authLimits:        newAuthLimits(cfg.Accounts),
+		Notifier:           notify.New(),
+		Channels:           make(map[string]*ChannelState),
+		MaxConn:            10_000, // through testing, assuming a steady flow of connections, 10k connections will use 200 millicores
+		MaxClipSize:        40,
+		TempDir:            tempDir,
+		ScratchDir:         filepath.Join(tempDir, scratchDirName),
+		mediaCommitTimeout: defaultMediaCommitTimeout,
+		IncomingStreamTTL:  time.Duration(ttlMinutes) * time.Minute,
+		Version:            version,
+		BuildTime:          buildTime,
+		QueueIncoming:      cfg.LiveDetect.QueueIncoming,
+		QueueMembersOnly:   cfg.LiveDetect.QueueMembersOnly,
+		Accounts:           cfg.Accounts,
+		authLimits:         newAuthLimits(cfg.Accounts),
 	}
 	app.ctx, app.cancel = context.WithCancel(context.Background())
+	app.clipLimits = newClipLimits(app.ctx, cfg.Clips)
 
 	// The announcer is the only thing allowed to post to audience webhooks.
 	// It runs deliveries through goBackground so shutdown waits for a post in
@@ -196,6 +218,7 @@ func NewApp(cfg config.Config, st *store.Store, tempDir, version, buildTime stri
 			BaseMediaFolder: filepath.Join(tempDir, cc.Name),
 			NumPastStreams:  cc.NumPastStreams,
 			Hub:             ws.NewHub(cc.Name, app.MaxConn),
+			syncMetrics:     metrics.WSSyncFor(cc.Name),
 		}
 		cs.AdminChangeCounter.Store(time.Now().UnixMilli())
 		app.Channels[cc.Name] = cs
@@ -248,17 +271,41 @@ func announceChannels(channels []config.ChannelConfig) map[string]announce.Chann
 	return out
 }
 
+// scratchDirName is ScratchDir's name inside TempDir. TempDir also holds
+// server.db, the logs (_logs) and, with local storage, one media folder per
+// channel, so scratch gets a folder of its own: that is what makes wiping it
+// at startup safe.
+const scratchDirName = "_scratch"
+
 // Init performs the environment side effects the app needs before serving:
-// temp/media directories and worker-status seeding.
+// temp/media directories, an empty scratch directory, and worker-status
+// seeding.
 func (app *App) Init(ctx context.Context) error {
 	if err := os.MkdirAll(app.TempDir, 0755); err != nil {
 		return fmt.Errorf("create temp folder: %w", err)
 	}
 	for _, cs := range app.Channels {
+		if filepath.Clean(cs.BaseMediaFolder) == filepath.Clean(app.ScratchDir) {
+			// Wiping the scratch directory would delete this channel's media.
+			return fmt.Errorf("channel %q collides with the scratch directory %s; rename the channel", cs.Key, app.ScratchDir)
+		}
 		if err := os.MkdirAll(cs.BaseMediaFolder, 0755); err != nil {
 			return fmt.Errorf("create base media folder for %s: %w", cs.Key, err)
 		}
 	}
+
+	// Anything in scratch belongs to a process that is gone: a request cut
+	// off by a restart, a crash or the OOM killer never ran its cleanup. This
+	// is the only process using it (a single instance), so it is emptied
+	// rather than swept by age. The volume is persistent, so without this
+	// every interrupted job would leak its files for good.
+	if err := os.RemoveAll(app.ScratchDir); err != nil {
+		return fmt.Errorf("clear scratch folder: %w", err)
+	}
+	if err := os.MkdirAll(app.ScratchDir, 0755); err != nil {
+		return fmt.Errorf("create scratch folder: %w", err)
+	}
+	app.sweepLegacyScratch()
 
 	// Reset worker status to remove stale entries, then seed a row per channel.
 	if err := app.Store.ResetWorkerStatus(ctx); err != nil {
@@ -270,7 +317,86 @@ func (app *App) Init(ctx context.Context) error {
 			return fmt.Errorf("initialize worker status for %s: %w", cs.Key, err)
 		}
 	}
+
+	// Metrics are in memory and start empty on every restart. Create each
+	// channel's counters at zero, so increase() counts the first event after
+	// the restart, and put back the activation gauge of any stream that is
+	// still live.
+	for _, cs := range app.Channels {
+		metrics.InitKey(cs.Key)
+	}
+	app.restoreActiveStreams(ctx)
 	return nil
+}
+
+// legacyScratchExts are the extensions of the scratch files earlier versions
+// wrote straight into TempDir: worker media conversions (.raw, .m4a, .jpg),
+// clips and trims (.m4a, .mp3, .mp4) and Full VOD builds (.raw, .mp4, .m4a).
+var legacyScratchExts = map[string]bool{".raw": true, ".m4a": true, ".mp3": true, ".mp4": true, ".jpg": true}
+
+// legacyMergePrefix names the directories earlier versions of MergeRawAudio
+// made in TempDir.
+const legacyMergePrefix = "merge_"
+
+// sweepLegacyScratch removes what earlier versions left at TempDir's top
+// level when a request was cut off mid-job: before ScratchDir, every scratch
+// file went there, and nothing looks there any more - the Full VOD builds,
+// which left the largest (a whole stream's raw media), are gone altogether.
+// It is deliberately narrow, since TempDir also holds the database, the logs
+// and each channel's media: only regular files with a scratch extension, and
+// merge_ directories that are not a channel's media folder, at the top level
+// alone. Best effort: a failure is logged and startup carries on.
+func (app *App) sweepLegacyScratch() {
+	entries, err := os.ReadDir(app.TempDir)
+	if err != nil {
+		slog.Warn("failed to read the temp folder for leftover scratch files", "func", "sweepLegacyScratch", "dir", app.TempDir, "err", err)
+		return
+	}
+	channelDirs := make(map[string]bool, len(app.Channels))
+	for _, cs := range app.Channels {
+		channelDirs[filepath.Clean(cs.BaseMediaFolder)] = true
+	}
+
+	removed, freed := 0, int64(0)
+	for _, e := range entries {
+		path := filepath.Join(app.TempDir, e.Name())
+		var size int64
+		switch {
+		case e.Type().IsRegular() && legacyScratchExts[strings.ToLower(filepath.Ext(e.Name()))]:
+			if info, err := e.Info(); err == nil {
+				size = info.Size()
+			}
+			err = os.Remove(path)
+		case e.IsDir() && strings.HasPrefix(e.Name(), legacyMergePrefix) && !channelDirs[filepath.Clean(path)]:
+			size = dirSize(path)
+			err = os.RemoveAll(path)
+		default:
+			continue
+		}
+		if err != nil {
+			slog.Warn("failed to remove a leftover scratch file", "func", "sweepLegacyScratch", "path", path, "err", err)
+			continue
+		}
+		removed++
+		freed += size
+	}
+	if removed > 0 {
+		slog.Info("removed scratch files left in the temp folder by earlier versions", "func", "sweepLegacyScratch", "count", removed, "bytes", freed)
+	}
+}
+
+// dirSize totals the sizes of the regular files under dir, best effort.
+func dirSize(dir string) int64 {
+	var total int64
+	filepath.WalkDir(dir, func(_ string, d os.DirEntry, err error) error {
+		if err == nil && d.Type().IsRegular() {
+			if info, err := d.Info(); err == nil {
+				total += info.Size()
+			}
+		}
+		return nil
+	})
+	return total
 }
 
 // Close stops all background tasks, waits for per-channel writers, and closes
@@ -287,6 +413,10 @@ func (app *App) Close() error {
 
 	app.wg.Wait()
 	for _, cs := range app.Channels {
+		// Canceling the context stops every idle write pump; closing the
+		// connections also frees one blocked writing to a peer that stopped
+		// reading, which would otherwise hold Wait until its write deadline.
+		cs.Hub.CloseAll()
 		cs.Hub.Wait()
 	}
 	if app.Store != nil {
@@ -383,16 +513,20 @@ func isClientGone(err error) bool {
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
-// report500 records a server-side error: bumps the 500 metric, notifies
-// Discord, and logs at Error level. If the error is a client disconnect,
-// it logs at Info level and skips the alert. The caller is responsible
-// for writing the HTTP response and any cleanup.
+// report500 records a server-side error: notifies Discord and logs at Error
+// level. If the error is a client disconnect, it logs at Info level and skips
+// the alert. The caller is responsible for writing the HTTP response and any
+// cleanup. The response itself is counted in lt_500_errors by the request
+// metrics middleware (see httpmetrics.go), once per response, so nothing is
+// counted here; a fault is marked for it, so the 5xx is counted as one even
+// when the client left before it was written.
 func (app *App) report500(r *http.Request, err error, msg string, attrs ...any) {
 	if isClientGone(err) {
 		slog.Info("client canceled request", append(attrs, "path", r.URL.Path, "err", err)...)
 		return
 	}
-	metrics.Http500Errors.Inc()
+	markServerFault(r)
+	app.reported500.Add(1)
 	app.Discord.Notify500Error(fmt.Errorf("%s: %w", msg, err), r.URL.Path)
 	slog.Error(msg, append(attrs, "err", err)...)
 }

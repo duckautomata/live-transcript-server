@@ -42,7 +42,7 @@ func (app *App) withSiteAdmin(h http.HandlerFunc) http.HandlerFunc {
 		provided := r.Header.Get("X-Admin-Key")
 		if provided == "" || subtle.ConstantTimeCompare([]byte(provided), []byte(app.AdminKey)) != 1 {
 			ip := app.clientIP(r)
-			if ok, wait := app.authLimits.siteAdmin.Allow(ip); !ok {
+			if ok, wait := app.authLimits.siteAdmin.Allow(app.rateKey(r)); !ok {
 				tooMany(w, wait, "Too many attempts. Try again in "+humanDuration(wait)+".")
 				return
 			}
@@ -432,6 +432,7 @@ func (app *App) deleteSiteAccountHandler(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	app.authLimits.lockout.ResetPrefix(strings.ToLower(u.Username) + "|")
+	app.authLimits.accounts.Forget(strings.ToLower(u.Username))
 	app.notifySiteAdminAction(r, "Account deleted", discord.AdminField{Name: "Account", Value: u.Username, Inline: true})
 	slog.Warn("site admin deleted an account", "func", "deleteSiteAccountHandler", "user", u.Username)
 	for _, cs := range app.Channels {
@@ -441,13 +442,17 @@ func (app *App) deleteSiteAccountHandler(w http.ResponseWriter, r *http.Request)
 }
 
 // deleteSiteAccountLockoutsHandler forgets every address's failed attempts
-// against the account's username: the operator's unlock.
+// against the account's username and refills its account-wide budget: the
+// operator's unlock. An empty budget counts as one lock cleared.
 func (app *App) deleteSiteAccountLockoutsHandler(w http.ResponseWriter, r *http.Request) {
 	u, ok := app.siteAccount(w, r)
 	if !ok {
 		return
 	}
 	n := app.authLimits.lockout.ResetPrefix(strings.ToLower(u.Username) + "|")
+	if app.authLimits.accounts.Reset(strings.ToLower(u.Username)) {
+		n++
+	}
 	app.notifySiteAdminAction(r, "Account unlocked",
 		discord.AdminField{Name: "Account", Value: u.Username, Inline: true},
 		discord.AdminField{Name: "Locks cleared", Value: strconv.Itoa(n), Inline: true})
