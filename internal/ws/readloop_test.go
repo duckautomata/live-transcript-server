@@ -128,7 +128,9 @@ func readUntilClose(t *testing.T, conn *websocket.Conn) (int, int) {
 			continue
 		}
 		var closeErr *websocket.CloseError
-		if errors.As(err, &closeErr) {
+		// gorilla reports a connection that ends without a close frame as
+		// CloseAbnormalClosure, unless it was reset.
+		if errors.As(err, &closeErr) && closeErr.Code != websocket.CloseAbnormalClosure {
 			return closeErr.Code, pongs
 		}
 		var netErr net.Error
@@ -326,33 +328,53 @@ func TestReadLoopIgnoresUnknownEvents(t *testing.T) {
 // TestReadLoopDropsFrameFlood: a peer sending frames faster than its budget
 // is closed after the burst instead of being answered without end.
 func TestReadLoopDropsFrameFlood(t *testing.T) {
-	logs := captureInfoLogs(t)
-	h := NewHub("test-flood", 4)
-	_, clientConn, done := readLoopClient(t, h)
+	for _, tc := range []struct {
+		name  string
+		event EventType
+	}{
+		{"pings", EventPing},
+		// Never answered, so nothing but the budget can end this one.
+		{"unknown events", "hello"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := captureInfoLogs(t)
+			before := disconnectCounts()
+			h := NewHub("test-flood", 4)
+			_, clientConn, done := readLoopClient(t, h)
 
-	const sent = 3 * frameBurst
-	for i := range sent {
-		if err := clientConn.WriteJSON(Message{Event: EventPing, Data: map[string]any{"timestamp": i}}); err != nil {
-			break // the server has closed the connection
-		}
-	}
-	// The server closes with the flood's frames still unread, so TCP may
-	// reset the connection before its close frame arrives. Either way the
-	// peer is cut off, which is what matters.
-	code, pongs := readUntilClose(t, clientConn)
-	if code != websocket.ClosePolicyViolation && code != noCloseFrame {
-		t.Errorf("close code %d, want %d (policy violation) or a reset", code, websocket.ClosePolicyViolation)
-	}
-	if pongs >= sent {
-		t.Errorf("all %d pings were answered; the flood was never cut off", sent)
-	}
-	waitReadLoop(t, done)
-	if got := h.Connections(); got != 0 {
-		t.Errorf("Connections = %d after the drop, want 0", got)
-	}
-	h.Wait()
-	if got := logs.String(); got != "" {
-		t.Errorf("a frame flood logged above Debug:\n%s", got)
+			const sent = 3 * frameBurst
+			for i := range sent {
+				if err := clientConn.WriteJSON(Message{Event: tc.event, Data: map[string]any{"timestamp": i}}); err != nil {
+					break // the server has closed the connection
+				}
+			}
+			code, pongs := readUntilClose(t, clientConn)
+			if pongs >= sent {
+				t.Errorf("all %d pings were answered; the flood was never cut off", sent)
+			}
+			waitReadLoop(t, done)
+			if got := h.Connections(); got != 0 {
+				t.Errorf("Connections = %d after the drop, want 0", got)
+			}
+			h.Wait()
+
+			// On a busy machine the pings can fill the pong queue before the
+			// write pump gets to run, which ends the flood ahead of the budget.
+			want := DisconnectTooManyFrames
+			if tc.event == EventPing && disconnectCounts()[DisconnectPongQueueFull] > before[DisconnectPongQueueFull] {
+				want = DisconnectPongQueueFull
+			}
+			expectDisconnects(t, before, want, 1)
+			// The server closes with the flood's frames still unread, so TCP may
+			// reset the connection before its close frame arrives. Either way the
+			// peer is cut off, which is what matters.
+			if want == DisconnectTooManyFrames && code != websocket.ClosePolicyViolation && code != noCloseFrame {
+				t.Errorf("close code %d, want %d (policy violation) or no close frame", code, websocket.ClosePolicyViolation)
+			}
+			if got := logs.String(); got != "" {
+				t.Errorf("a frame flood logged above Debug:\n%s", got)
+			}
+		})
 	}
 }
 
