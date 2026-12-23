@@ -9,6 +9,7 @@ _System_
 - **[Server System](#server-system)**
 - **[Flows](#flows)**
 - **[Events](#events)**
+- **[Worker Assignment](#worker-assignment)**
 - **[Live Detection](#live-detection)**
 - **[Notification Events](#notification-events)**
 - **[Media Clipping](#media-clipping)**
@@ -29,7 +30,7 @@ _Docker_
 
 ### Live Transcript System
 Live Transcript is a system that contains three programs:
-- Worker: [live-transcript-worker](https://github.com/duckautomata/live-transcript-worker)
+- Worker: [live-transcript-worker](https://github.com/duckautomata/live-transcript-worker). There can be several, sharing the same channels: see [Worker Assignment](#worker-assignment).
 - Server: [live-transcript-server](https://github.com/duckautomata/live-transcript-server)
 - Client: [live-transcript](https://github.com/duckautomata/live-transcript)
 
@@ -56,6 +57,7 @@ Stream Start
 - worker calls /{key}/activate?data...
 - Server updates data with the new stream and broadcasts details to all clients
 - 200 means the stream was activated, 208 that it already was the live stream (nothing to do), and 500 a database error: the stream was not activated and the worker should retry.
+- 423, here and on every call below, means the channel or stream is another worker's: see [Worker Assignment](#worker-assignment).
 - With R2 storage, a new stream also gets a small marker object under {key}/{stream}/raw/ so the bucket's lifecycle rule ages it out like any other stream, even one with mediaType none. The marker write and the R2 reconcile run in the background; the worker's request never waits on R2.
 
 Stream is running
@@ -108,6 +110,85 @@ Every message is a JSON object `{"event": ..., "data": ...}`; the events and the
 - `updatedStream` - an admin edited a stream's details.
 - `deletedStream` - an admin deleted a stream.
 - `pong` - the answer to the client's `ping`.
+
+### Worker Assignment
+
+Any number of workers can list the same channel. The server gives each channel
+to exactly one of them; the others are its backups and leave it alone.
+
+**Setting it up**
+1. Give every worker its own name (`regular-1`, `cloud-1`): letters, digits, `-` and
+   `_`. It is sent as `X-Worker-ID` on every request. Two workers with the same
+   name count as one, and both would work on the channel.
+2. List the channels on every worker that should be able to take them.
+3. Set `preferredWorker` on each channel in this server's config.
+
+To change the preferred worker without a restart, use **Make preferred** on the
+channel's admin page, or the list on the site admin page. That choice is stored,
+and overrides the config until it is cleared. To take a worker down for
+maintenance, **Pause** it on the site admin page: its channels move to their
+backups, apart from a stream it is capturing.
+
+**Which worker has a channel**
+
+| When | The channel is on |
+| --- | --- |
+| Nothing is live | The preferred worker. If it is offline (no heartbeat for 150 seconds), paused, or reports a problem such as signed-out YouTube cookies, the best of the others, until it is well again. |
+| A stream is live, no line yet | One worker at a time. It has `workers.startTimeoutSeconds` (180 by default) to produce the first line. Its turn ends early if it goes offline, reports a problem, is paused, says it cannot start the stream, or takes the stream off the queue. |
+| No worker can start it | Nobody. The stream is marked as offline: see below. |
+| The stream has a line | The worker that sent it, until the stream ends, even if that worker goes offline. Another would have to start the transcript over, so nothing moves it: not a pause, not a new preferred worker. |
+
+So a stream only ever changes worker while its transcript is empty.
+
+**When no worker can start a stream.** Workers that are offline or report a
+problem are skipped, and one that failed on a stream does not get it again. Once
+none is left, the stream is marked as offline, Discord is alerted, and nobody
+works on it any more. It starts again when a worker recovers or comes online, or
+with **Restart worker** on the admin page.
+
+There is one exception, because it may pass by itself: a cloud worker whose
+transcription service is down. If another worker can take the stream, it does.
+If not, the cloud worker gets one more `startTimeoutSeconds` to see whether the
+service comes back.
+
+**Restart worker** (`POST /{key}/restart`) depends on how far the stream got:
+
+- It has lines: the worker that has it drops the capture, opens the stream again
+  and continues the transcript. It is never moved to another worker. If that one
+  is offline, the restart waits for it.
+- It has no line yet, or no worker could start it: it starts over, and every
+  worker that is online gets a new turn, the preferred one first. Those that
+  report a problem are tried too, after the healthy ones, since the restart is
+  how to say that it was fixed. If they all fail again, there is another alert.
+- Nothing is live: the worker reads its queue again.
+
+A stream counts as live when [Live Detection](#live-detection) says so. With
+detection off, only a worker's own activate says it, so a stream the assigned
+worker never activated is not noticed.
+
+**What a worker has to do**
+- `POST /status` answers `{"worker": "cloud-1", "channels": {"doki": {"assigned": false}}}`.
+  `GET /{key}/incoming` carries `assigned` too, and `GET /events` reports
+  `assignment` when a channel is given to the worker or taken from it.
+- Capture only assigned channels. Stop a capture that has no line yet when its
+  channel is taken away, and on any `423`.
+- Send the first line only once transcription works. A line is what makes the
+  stream the worker's for good, so an empty line from a broken GPU would keep
+  the backup out.
+- `POST /{key}/start_failed` `{"reason": "...", "temporary": false}` when it
+  cannot start a stream, so the backup need not wait for the time to run out,
+  and stop its capture. `temporary` says that the trouble may pass by itself.
+  With that, an answer of `"assigned": true` means that nobody else can take the
+  stream: go on trying, and say so again while it lasts.
+- Send `problem` in `POST /status` while it is broken, so that it is skipped.
+
+A worker that sends no name is `default`. That keeps an older worker working on
+its own, but several of them count as one worker, so older workers must not
+share a channel. Upgrade the server first, then each worker between streams.
+Renaming a worker makes it a new one; the old name is forgotten after a week.
+
+Discord (`discord.webhookUrl`) is told when a stream moves to a backup, when no
+worker can start one, and when a worker goes offline or comes back.
 
 ### Live Detection
 
@@ -322,8 +403,8 @@ does not announce a channel's whole back catalogue.
 
 Two admin endpoints recover a missed YouTube go-live without restarting the
 server. Both take the channel's admin key (`X-Admin-Key`) and are on the admin
-page under the **Live detection legs** card (Notifications tab), which offers
-them when the channel is watched on YouTube (`liveDetectYouTube` in
+page's **Notifications** view under **Check a YouTube video**, which is there
+when the channel is watched on YouTube (`liveDetectYouTube` in
 `GET /{channel}/admin/info`). Both run on the detector's discovery goroutine,
 between passes - the members-only bookkeeping they share with discovery
 belongs to that goroutine alone - and a request waits at most 45 seconds for
@@ -376,7 +457,7 @@ one channel's script double the discovery rate and spend the whole budget.
 #### Runbook: a stream is live but was not detected
 
 1. **Start the transcript.** Queue the stream from the admin page's
-   **Incoming queue** as `https://www.youtube.com/watch?v=<id>`. The worker
+   **Queue** as `https://www.youtube.com/watch?v=<id>`. The worker
    picks it up in about 16 seconds, and every minute spent on the steps below
    is otherwise lost from the transcript. That form is the one detection queues
    itself, so if detection gets there while the entry is still waiting, the
@@ -384,9 +465,9 @@ one channel's script double the discovery rate and spend the whole budget.
 2. **Let detection record it.** Paste the same URL into **Check video**.
    Detection claims the stream and runs its announcements within seconds -
    late, and the late-detection alert pings the operator feed if it started
-   more than ten minutes ago. The answer's `unretired` (shown as *was hidden
-   from discovery*) says whether a negative cache was hiding it although it
-   had not ended.
+   more than ten minutes ago. The answer's `unretired` (shown as *Detection had
+   wrongly given up on this video*) says whether a negative cache was hiding it
+   although it had not ended.
 3. **Find out why.** Search the server log (`tmp/_logs/server*.log`, JSON) for
    the video id and for the channel key (`"key":"<channel>"`). Discovery lines
    name the ids they seeded, drop lines carry a `reason` and the state and
@@ -486,21 +567,21 @@ before accounts existed show there as *legacy admin* and can only be deleted.
 **Site admin** (`credentials.adminKey`; `/admin/ui` and `/admin/*`): the
 operator's page over the whole site, separate from the per-channel admin
 pages and gated by its own key (wrong keys are throttled per address; no key
-configured turns the page off). It shows every account with its event,
-webhook and session counts, the channels it posts on, when it signed up, last
-signed in and was last active, and its last delivery error; each account's
-events can be expanded (webhooks masked, as everywhere outside the owner's
-editor) and deleted one by one. Per account it can **unlock** (forget every
+configured turns the page off). **Workers** lists the workers and sets each
+channel's preferred one (see above). **Accounts** lists every account with the
+channels it posts on, when it was last active and its last delivery error.
+**Manage** opens an account: when it signed up and last signed in, its events
+(webhooks masked, as everywhere outside the owner's editor), which can be
+deleted one by one, and its actions. It can **unlock** (forget every
 address's failed attempts against the username and refill its account-wide
-budget), **sign out everywhere**,
-**disable** with a reason (sign-in and every session are refused with the
+budget), **sign out everywhere**, **disable** with a reason (sign-in and every session are refused with the
 reason, the account's events stop firing but are kept, and the channel admin
 pages label them *(disabled)*), **enable**, **delete events** and **delete the
-account**. Site-wide it shows totals, recent sign-ups, the last failed or
-partial deliveries across every account, live detection's legs, and can
-close and reopen sign-ups at runtime (`accounts.disableRegistration` in the
-config closes them regardless). Every action is posted to the admin audit
-webhook and logged. The channel names `admin`, `auth`, `status`, `events`,
+account**. The page can also close and reopen sign-ups at runtime
+(`accounts.disableRegistration` in the config closes them regardless).
+**Notifications** shows the last failed or partial deliveries across every
+account, and whether live detection's sources work. Every action is posted to
+the admin audit webhook and logged. The channel names `admin`, `auth`, `status`, `events`,
 `livedetect`, `metrics`, `health` and `version` are reserved for these routes
 and refused by config validation.
 
@@ -574,7 +655,7 @@ Because we don't know what type of media the worker will send to us (MPEG-TS aud
 - audio
 - video
 
-When the stream starts, the worker will tell the server what media type it will send for that stream. Once mediaType is set, it cannot change for the entirety of that stream.
+When the stream starts, the worker will tell the server what media type it will send for that stream. Once the stream has a line, its mediaType cannot change. Before that, a backup worker taking the stream over replaces it with its own.
 When the server receives new media data, it will
 1. save the untrusted data as a `.raw` file under tmp/{key}/media using the line id as the file name.
 2. use FFmpeg to extract the audio from it and save it in a `.mp3` using the same line ID as the file name.
@@ -739,6 +820,7 @@ Every metric is declared in `internal/metrics/metrics.go`, with its meaning in t
 - **Error counters.** `lt_400_errors` and `lt_500_errors` count responses by status class, once each, for every route. `499` is in neither. Deliberate 503s, such as all clip slots busy, are in `lt_500_errors`: filter `lt_http_requests_total` by route and code to tell them apart. Clip and trim jobs that ran past their 100 seconds are answered with a `500` marked `X-Clip-Error: timeout`, so they count as `500`s; `lt_clip_timeouts_total` counts those jobs on their own. Faults alerted on Discord are reported once per fault, so one clip job failing (or timing out) for two callers is one alert and two counted 500s. A fault's response keeps its status in both counters even when the client had already left; any other error answered to a departed client is a `499`.
 - **Per-channel totals.** The `lt_total_*_per_key` counters and the `lt_transcript_fetch_lines` and `lt_past_stream_fetch_age_seconds` histograms exist at zero for every channel from startup, so `increase()` also counts the first event after a restart. Use `increase(...[$__range])` rather than the raw value: the raw value restarts from zero on every deploy.
 - **Deprecated per-stream gauges.** The `lt_stream_*_per_key` gauges are deprecated and will be removed. They reset when a channel's next stream starts and are lost on every restart. Use `increase()` of the matching `lt_total_*_per_key` counter instead.
+- **Workers.** `lt_channel_worker{key,worker}` has one series per channel, on the worker it is on: 1 for the preferred worker (or any, when none is set), 2 for one standing in. `lt_worker_failovers_total{key,worker,reason}` counts streams taken from `worker` before their first line. `lt_worker_start_seconds{worker}` runs from the server seeing the stream live to its first line, so after a failover it includes the failed worker's turn. `lt_worker_rejected_total{key,worker,request}` counts the `423`s: a few after a failover are the slow worker finding out, a steady flow is a worker that ignores its assignment.
 - **Live stream.** `lt_activated_streams_per_key{key,stream_id,stream_title}` has at most one series per channel while a stream is live, valued at its start time in unix seconds. It follows title edits and `/sync` retitles, and is rebuilt from the database at startup, so a stream that is live across a redeploy stays on the dashboard.
 - **Past-stream age.** `lt_past_stream_fetch_age_seconds` is observed whenever a viewer opens a past stream: the age is now minus the stream's activation time. Its buckets run from 30 minutes to 30 days, a day apart or closer within the 7-day R2 retention window. Fetches are rare, so read it as a distribution over a long range rather than as a rate.
 - **Build.** `lt_build_info{version}` is always 1, with one series for the running build's version. Every dev image reports `dev`, and a restart of the same build keeps its version, so a version change marks a production release but not every deploy or restart. For restart markers use `process_start_time_seconds`, as the dashboards do.

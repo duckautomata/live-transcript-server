@@ -56,6 +56,85 @@ type WorkerStatusRequest struct {
 	// is never treated as a failure.
 	CookieState  string `json:"cookie_state,omitempty"`
 	CookieReason string `json:"cookie_reason,omitempty"`
+	// Problem is optional: what is keeping the worker from doing its job even
+	// though it is up, such as a transcription model that will not load. Empty
+	// means nothing is known to be wrong.
+	Problem string `json:"problem,omitempty"`
+}
+
+// WorkerStatusResponse answers the heartbeat: for each channel the worker
+// listed, whether it is the one to run it.
+type WorkerStatusResponse struct {
+	Worker   string                         `json:"worker"`
+	Channels map[string]WorkerChannelStatus `json:"channels"`
+}
+
+// WorkerChannelStatus is one channel's part of a WorkerStatusResponse.
+type WorkerChannelStatus struct {
+	Assigned bool `json:"assigned"`
+}
+
+// DefaultWorkerID is the worker name of every worker that does not send one.
+const DefaultWorkerID = "default"
+
+// Worker is one worker process, by the name in its config.
+type Worker struct {
+	ID        string
+	Version   string
+	BuildTime string
+	LastSeen  int64
+	// Paused is the operator taking the worker out of rotation: it is given
+	// a channel only when no other worker can take it.
+	Paused bool
+	// Problem is what the worker says is wrong with it; empty for nothing.
+	// One with a problem is skipped.
+	Problem string
+	// OfflineAlerted is set once the operator has been told it is offline.
+	OfflineAlerted bool
+}
+
+// Assignment is the one worker a channel is on. See server/assignment.go for
+// the rules.
+type Assignment struct {
+	ChannelKey string
+	// Preferred is the admin's choice of worker; empty means the config's.
+	Preferred string
+	WorkerID  string
+	// Reason is why WorkerID has the channel (an assign* constant).
+	Reason     string
+	AssignedAt int64
+
+	// An attempt is the time from a stream being live to its first line.
+	// AttemptKey is the stream or broadcast being started, empty when none is.
+	AttemptKey       string
+	AttemptStartedAt int64
+	// AttemptTurnAt is when the current worker's turn to start it began.
+	AttemptTurnAt int64
+	// AttemptFailed are the workers that could not start it.
+	AttemptFailed []StartFailure
+	// AttemptWaited is set once everyone had failed and one of them got a
+	// second turn, because its trouble may pass.
+	AttemptWaited bool
+	// AttemptForced is an admin having restarted the stream: workers that
+	// report a problem are tried too.
+	AttemptForced bool
+	// AttemptOver is set once no worker could start the stream.
+	AttemptOver bool
+}
+
+// StartFailure is a worker that was given a live stream and produced no line.
+type StartFailure struct {
+	WorkerID string `json:"worker"`
+	Reason   string `json:"reason"` // an assign* constant
+	// Detail is the worker's own account of it, when it gave one.
+	Detail string `json:"detail,omitempty"`
+	At     int64  `json:"at"`
+	// Temporary is the worker saying that its trouble may pass by itself: its
+	// transcription service is down.
+	Temporary bool `json:"temporary,omitempty"`
+	// Down is whether the worker has been offline or reported a problem since.
+	// Once it is well again it gets another turn.
+	Down bool `json:"down,omitempty"`
 }
 
 // ServerInfo represents the version information of the server.

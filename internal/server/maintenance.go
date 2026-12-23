@@ -17,7 +17,7 @@ const workerActiveWindow = 5 * time.Minute
 
 // StartMaintenanceLoop starts the periodic background sweeps: orphaned
 // transcript cleanup, R2 DB/storage reconciliation, worker liveness alerts,
-// and incoming-queue TTL cleanup. All loops stop when the app context is
+// channel-to-worker assignment, and incoming-queue TTL cleanup. All loops stop when the app context is
 // canceled.
 func (app *App) StartMaintenanceLoop() {
 	slog.Info("starting maintenance loop", "func", "StartMaintenanceLoop", "storage_is_local", app.Storage.IsLocal())
@@ -27,6 +27,7 @@ func (app *App) StartMaintenanceLoop() {
 		app.runPeriodic(4*time.Hour, true, app.pruneExpiredStreams)
 	}
 	app.runPeriodic(2*time.Hour, false, app.checkWorkerStatus)
+	app.runPeriodic(assignmentInterval, true, app.updateAssignments)
 	app.runPeriodic(15*time.Minute, true, app.cleanupIncomingStreams)
 	app.runPeriodic(12*time.Hour, false, app.cleanupDetections)
 	app.runPeriodic(6*time.Hour, false, app.cleanupSessions)

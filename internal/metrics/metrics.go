@@ -405,6 +405,58 @@ var (
 		[]string{"key", "stream_id", "stream_title"},
 	)
 
+	// Workers. A worker label is the name in the worker's config, or
+	// "default" for one that does not send a name; the server only takes
+	// names from holders of the worker API key.
+
+	// ChannelWorker is set through SetChannelWorker, which keeps it to one
+	// series per channel.
+	ChannelWorker = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "lt_channel_worker",
+		Help: "The worker each channel is on, one series per key: 1 when it is the preferred worker or none is set, 2 when it is standing in for the preferred one.",
+	},
+		[]string{"key", "worker"},
+	)
+	WorkerOnline = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "lt_worker_online",
+		Help: "Whether the worker's heartbeats are arriving (1) or it is offline (0).",
+	},
+		[]string{"worker"},
+	)
+	WorkerPaused = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "lt_worker_paused",
+		Help: "Whether the worker is paused (1), so it only gets channels no other worker can take.",
+	},
+		[]string{"worker"},
+	)
+	// WorkerFailovers counts live streams given to another worker before
+	// their first line. After it a stream never changes worker.
+	WorkerFailovers = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "lt_worker_failovers_total",
+		Help: "Live streams moved to another worker because this one had produced no line, by reason: offline, no_lines (ran out of time), gave_up (said it cannot start it), problem (reported one) or paused.",
+	},
+		[]string{"key", "worker", "reason"},
+	)
+	WorkerStartsFailed = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "lt_worker_starts_failed_total",
+		Help: "Live streams marked as offline because no worker could start them.",
+	},
+		[]string{"key"},
+	)
+	WorkerStartSeconds = promauto.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "lt_worker_start_seconds",
+		Help:    "Time from the server seeing a stream live to its first line, by the worker that produced it. Includes the turns of any workers that failed first.",
+		Buckets: []float64{15, 30, 45, 60, 90, 120, 180, 240, 300, 450, 600, 1200},
+	},
+		[]string{"worker"},
+	)
+	WorkerRejected = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "lt_worker_rejected_total",
+		Help: "Worker requests refused because the channel or stream is another worker's, by request: activate, line, sync, media, incoming or restart.",
+	},
+		[]string{"key", "worker", "request"},
+	)
+
 	// Live detection (shadow mode). LiveDetectDetections incrementing more
 	// than once for a single broadcast is the alarm bell for a dedupe failure:
 	// the ledger claim is supposed to make it exactly one per broadcast.
@@ -552,6 +604,7 @@ func InitKey(key string) {
 		TotalTranscriptFetches,
 		TotalAudioClipped, TotalVideoClipped,
 		TotalAudioTrimmed, TotalVideoTrimmed,
+		WorkerStartsFailed,
 	} {
 		c.WithLabelValues(key)
 	}
@@ -560,6 +613,52 @@ func InitKey(key string) {
 	// A channel nobody is watching reads 0, not "no data".
 	ClientsPerKey.WithLabelValues(key)
 	WSSyncFor(key)
+}
+
+// SetChannelWorker records the worker key is on, in place of any other, and
+// whether it is standing in for the preferred one. The server serializes calls
+// per key.
+func SetChannelWorker(key, worker string, standIn bool) {
+	ChannelWorker.DeletePartialMatch(prometheus.Labels{"key": key})
+	if worker == "" {
+		return // no worker could start its live stream
+	}
+	value := 1.0
+	if standIn {
+		value = 2
+	}
+	ChannelWorker.WithLabelValues(key, worker).Set(value)
+}
+
+// InitChannelWorker creates the per-key, per-worker counters at zero, for the
+// reason InitKey does. Call it when a worker lists a channel.
+func InitChannelWorker(key, worker string) {
+	for _, reason := range []string{"offline", "no_lines", "gave_up", "problem", "paused"} {
+		WorkerFailovers.WithLabelValues(key, worker, reason)
+	}
+	for _, request := range []string{"activate", "line", "sync", "media", "incoming", "restart"} {
+		WorkerRejected.WithLabelValues(key, worker, request)
+	}
+}
+
+// SetWorkerState records whether a worker is up and whether it is paused.
+func SetWorkerState(worker string, online, paused bool) {
+	set := func(g *prometheus.GaugeVec, on bool) {
+		v := 0.0
+		if on {
+			v = 1
+		}
+		g.WithLabelValues(worker).Set(v)
+	}
+	set(WorkerOnline, online)
+	set(WorkerPaused, paused)
+	WorkerStartSeconds.WithLabelValues(worker)
+}
+
+// ClearWorker removes a forgotten worker's gauges.
+func ClearWorker(worker string) {
+	WorkerOnline.DeleteLabelValues(worker)
+	WorkerPaused.DeleteLabelValues(worker)
 }
 
 // WSSync is one channel's lt_ws_sync_* series, resolved once so that a

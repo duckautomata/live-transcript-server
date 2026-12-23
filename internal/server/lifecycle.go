@@ -56,6 +56,9 @@ func (app *App) activateStream(ctx context.Context, cs *ChannelState, streamID s
 		// again from the row, which costs nothing and puts it back should it
 		// ever have been lost.
 		publishActiveStream(cs.Key, currentStream)
+		if err := app.adoptMediaType(ctx, cs, currentStream, mediaType); err != nil {
+			return false, err
+		}
 		slog.Debug("stream is already active, skipping event", "key", cs.Key, "func", "activateStream", "streamID", streamID)
 		return false, nil
 	}
@@ -77,6 +80,46 @@ func (app *App) activateStream(ctx context.Context, cs *ChannelState, streamID s
 	app.bumpAdminChange(cs.Key)
 	slog.Debug("reactivated existing stream, sent status event", "key", cs.Key, "func", "activateStream", "streamID", streamID)
 	return true, nil
+}
+
+// adoptMediaType switches a live stream that has no lines yet to the media type
+// of the worker activating it. That is a backup taking over from a worker that
+// activated the stream and then produced nothing, and the two may be set up to
+// capture different media. Viewers are sent the stream again: they learn its
+// media type nowhere else, and with no lines there is nothing for them to lose.
+// The caller holds the feed lock.
+func (app *App) adoptMediaType(ctx context.Context, cs *ChannelState, stream *model.Stream, mediaType string) error {
+	if mediaType == "" || mediaType == stream.MediaType {
+		return nil
+	}
+	capture, err := app.Store.GetStreamCapture(ctx, cs.Key, stream.StreamID)
+	if err != nil {
+		return fmt.Errorf("get stream capture: %w", err)
+	}
+	if capture.HasLines {
+		return nil
+	}
+	updated := *stream
+	updated.MediaType = mediaType
+	if err := app.Store.UpsertStream(ctx, &updated); err != nil {
+		return fmt.Errorf("update media type: %w", err)
+	}
+	if updated.MediaType == stream.MediaType {
+		return nil // an admin set it
+	}
+	cs.Hub.Broadcast(ws.Message{
+		Event: ws.EventNewStream,
+		Data: ws.EventNewStreamData{
+			StreamID:     updated.StreamID,
+			StreamTitle:  updated.StreamTitle,
+			StartTime:    updated.StartTime,
+			MediaType:    updated.MediaType,
+			MediaBaseURL: app.Storage.GetURL(""),
+			IsLive:       updated.IsLive,
+		},
+	})
+	app.bumpAdminChange(cs.Key)
+	return nil
 }
 
 // startNewStreamLocked makes ns the channel's current stream, in place of
@@ -296,7 +339,11 @@ func (app *App) broadcastPastStreams(ctx context.Context, cs *ChannelState) {
 func (app *App) deactivateStream(ctx context.Context, cs *ChannelState, streamID string) (bool, error) {
 	cs.lockFeed()
 	defer cs.unlockFeed()
+	return app.deactivateStreamLocked(ctx, cs, streamID)
+}
 
+// deactivateStreamLocked is deactivateStream for a caller holding the feed lock.
+func (app *App) deactivateStreamLocked(ctx context.Context, cs *ChannelState, streamID string) (bool, error) {
 	currentStream, err := app.Store.GetRecentStream(ctx, cs.Key)
 	if err != nil {
 		return false, fmt.Errorf("get recent stream: %w", err)

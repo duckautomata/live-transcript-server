@@ -2,7 +2,7 @@ package server
 
 import (
 	"context"
-	"embed"
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,37 +20,60 @@ import (
 	"live-transcript-server/internal/ws"
 )
 
-//go:embed admin_ui.html admin_site_ui.html
-var adminUIFS embed.FS
+// The two admin pages, and the stylesheet and script they share. Those are put
+// into each page (see adminPage), so that a page stays one request and works
+// below whatever path a reverse proxy mounts the server at.
+var (
+	//go:embed admin_ui.html
+	channelAdminHTML string
+	//go:embed admin_site_ui.html
+	siteAdminHTML string
+	//go:embed admin_ui_shared.css
+	adminSharedCSS string
+	//go:embed admin_ui_shared.js
+	adminSharedJS string
 
-// adminUIHandler serves the embedded admin UI page. The page itself is static
-// - auth is enforced on the API endpoints it calls. The JS reads the channel
-// from the URL and prompts for the per-channel admin key on first load.
-func (app *App) adminUIHandler(w http.ResponseWriter, r *http.Request, cs *ChannelState) {
-	data, err := adminUIFS.ReadFile("admin_ui.html")
-	if err != nil {
-		http.Error(w, "Failed to load admin UI", http.StatusInternalServerError)
-		slog.Error("failed to read admin UI template", "func", "adminUIHandler", "err", err)
-		return
-	}
+	channelAdminPage = adminPage(channelAdminHTML)
+	siteAdminPage    = adminPage(siteAdminHTML)
+)
+
+// adminPage fills an admin page's placeholders with the shared parts.
+func adminPage(html string) []byte {
+	return []byte(strings.NewReplacer("/* shared:css */", adminSharedCSS, "/* shared:js */", adminSharedJS).Replace(html))
+}
+
+// serveAdminPage sends an admin page. It is static and open to everyone: the
+// endpoints it calls ask for the key, and so does the page.
+func serveAdminPage(w http.ResponseWriter, page []byte) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	// Discourage caching so a redeploy with a fresh UI is picked up immediately.
 	w.Header().Set("Cache-Control", "no-store")
-	if _, err := w.Write(data); err != nil {
-		slog.Error("failed to write admin UI", "func", "adminUIHandler", "err", err)
+	if _, err := w.Write(page); err != nil {
+		slog.Error("failed to write admin page", "func", "serveAdminPage", "err", err)
 	}
+}
+
+// adminUIHandler serves a channel's admin page. The page reads the channel
+// from its own address.
+func (app *App) adminUIHandler(w http.ResponseWriter, r *http.Request, cs *ChannelState) {
+	serveAdminPage(w, channelAdminPage)
 }
 
 // AdminInfoResponse is the aggregated state returned by GET /{channel}/admin/info.
 type AdminInfoResponse struct {
-	Channel          string              `json:"channel"`
-	Worker           *model.WorkerStatus `json:"worker"`
-	Streams          []model.Stream      `json:"streams"`
-	IncomingURLs     []string            `json:"incomingUrls"`
-	RestartPending   bool                `json:"restartPending"`
-	RestartAt        int64               `json:"restartRequestedAt"`
-	Server           model.ServerInfo    `json:"server"`
-	ConnectedClients int                 `json:"connectedClients"`
+	Channel string              `json:"channel"`
+	Worker  *model.WorkerStatus `json:"worker"`
+	// Workers is every worker that lists this channel and which one has it;
+	// StreamWorkers names the worker that captured each stream, by stream ID,
+	// where one is recorded.
+	Workers          ChannelWorkersView `json:"workers"`
+	StreamWorkers    map[string]string  `json:"streamWorkers"`
+	Streams          []model.Stream     `json:"streams"`
+	IncomingURLs     []string           `json:"incomingUrls"`
+	RestartPending   bool               `json:"restartPending"`
+	RestartAt        int64              `json:"restartRequestedAt"`
+	Server           model.ServerInfo   `json:"server"`
+	ConnectedClients int                `json:"connectedClients"`
 	// MembershipEnabled tells the admin UI whether to render the membership-key
 	// section for this channel. True only when the archive server is configured
 	// and this channel has an archive-side name mapped.
@@ -83,6 +106,19 @@ func (app *App) getAdminInfoHandler(w http.ResponseWriter, r *http.Request, cs *
 	if worker != nil {
 		// Mirror the public /status endpoint's active-window rule.
 		worker.IsActive = time.Now().Unix()-worker.LastSeen < int64(workerActiveWindow.Seconds())
+	}
+
+	workers, err := app.channelWorkersView(ctx, cs)
+	if err != nil {
+		http.Error(w, "Database error", http.StatusInternalServerError)
+		slog.Error("failed to describe the channel's workers", "key", cs.Key, "func", "getAdminInfoHandler", "err", err)
+		return
+	}
+	streamWorkers, err := app.Store.GetStreamWorkers(ctx, cs.Key)
+	if err != nil {
+		http.Error(w, "Database error", http.StatusInternalServerError)
+		slog.Error("failed to get stream workers", "key", cs.Key, "func", "getAdminInfoHandler", "err", err)
+		return
 	}
 
 	streams, err := app.Store.GetAllStreams(ctx, cs.Key)
@@ -126,6 +162,8 @@ func (app *App) getAdminInfoHandler(w http.ResponseWriter, r *http.Request, cs *
 	writeJSON(w, AdminInfoResponse{
 		Channel:           cs.Key,
 		Worker:            worker,
+		Workers:           workers,
+		StreamWorkers:     streamWorkers,
 		Streams:           streams,
 		IncomingURLs:      incoming,
 		RestartPending:    restartAt > 0,
@@ -164,6 +202,7 @@ func (app *App) postAdminIncomingHandler(w http.ResponseWriter, r *http.Request,
 		slog.Error("failed to upsert incoming stream", "key", cs.Key, "func", "postAdminIncomingHandler", "err", err)
 		return
 	}
+	app.noteQueued(r.Context(), cs)
 	app.bumpAdminChange(cs.Key)
 	app.notifyAdminAction(r, cs, "Queued incoming stream",
 		discord.AdminField{Name: "URL", Value: url},
@@ -201,12 +240,11 @@ func (app *App) deleteAdminIncomingHandler(w http.ResponseWriter, r *http.Reques
 // postAdminRestartHandler triggers a worker restart for this channel.
 func (app *App) postAdminRestartHandler(w http.ResponseWriter, r *http.Request, cs *ChannelState) {
 	now := time.Now().Unix()
-	if err := app.Store.UpsertRestartRequest(r.Context(), cs.Key, now); err != nil {
+	if err := app.requestRestart(r.Context(), cs, now); err != nil {
 		http.Error(w, "Database error", http.StatusInternalServerError)
-		slog.Error("failed to set restart request", "key", cs.Key, "func", "postAdminRestartHandler", "err", err)
+		slog.Error("failed to request a restart", "key", cs.Key, "func", "postAdminRestartHandler", "err", err)
 		return
 	}
-	app.bumpAdminChange(cs.Key)
 	app.notifyAdminAction(r, cs, "Requested worker restart",
 		discord.AdminField{Name: "Requested At", Value: time.Unix(now, 0).UTC().Format(time.RFC1123), Inline: true},
 	)
@@ -260,8 +298,8 @@ func (app *App) deleteAdminStreamHandler(w http.ResponseWriter, r *http.Request,
 	if stream.IsLive {
 		// Refuse: a live worker would resync via /sync after the next push and
 		// resurrect the stream, causing confusing flicker for clients. Force
-		// the operator to stop the stream first (Stop current stream button).
-		http.Error(w, "Cannot delete a live stream. Use \"Stop current stream\" first, then delete it once the worker has deactivated it.", http.StatusConflict)
+		// the operator to stop the stream first (Stop stream button).
+		http.Error(w, "Cannot delete a live stream. Use \"Stop stream\" first, then delete it once it has ended.", http.StatusConflict)
 		return
 	}
 

@@ -32,7 +32,9 @@ func isValidID(s string) bool {
 func (app *App) RegisterRoutes(mux *http.ServeMux) {
 	slog.Info("registering endpoints", "func", "RegisterRoutes")
 
-	// Worker routes (X-API-Key)
+	// Worker routes (X-API-Key, and X-Worker-ID for the worker's name). What
+	// a worker may do depends on which channels are its own: see
+	// worker_access.go, and assignment.go for how that is decided.
 	mux.HandleFunc("POST /{channel}/activate", app.apiKeyMiddleware(app.withChannel(app.activateHandler)))
 	mux.HandleFunc("POST /{channel}/deactivate", app.apiKeyMiddleware(app.withChannel(app.deactivateHandler)))
 	mux.HandleFunc("POST /{channel}/sync", app.apiKeyMiddleware(app.withChannel(app.syncHandler)))
@@ -41,6 +43,7 @@ func (app *App) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /{channel}/statuscheck", app.apiKeyMiddleware(app.withChannel(app.statuscheckHandler)))
 	mux.HandleFunc("POST /status", app.apiKeyMiddleware(app.workerStatusHandler))
 	mux.HandleFunc("GET /events", longLived(app.apiKeyMiddleware(app.getEventsHandler)))
+	mux.HandleFunc("POST /{channel}/start_failed", app.apiKeyMiddleware(app.withChannel(app.startFailedHandler)))
 	mux.HandleFunc("GET /{channel}/incoming", app.apiKeyMiddleware(app.withChannel(app.getIncomingHandler)))
 	mux.HandleFunc("DELETE /{channel}/incoming", app.apiKeyMiddleware(app.withChannel(app.deleteIncomingHandler)))
 	mux.HandleFunc("POST /{channel}/restart", app.apiKeyMiddleware(app.withChannel(app.postRestartHandler)))
@@ -58,6 +61,7 @@ func (app *App) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /{channel}/admin/stream/{streamID}", app.withAdminChannel(app.deleteAdminStreamHandler))
 	mux.HandleFunc("POST /{channel}/admin/stream/{streamID}", app.withAdminChannel(app.postAdminStreamHandler))
 	mux.HandleFunc("POST /{channel}/admin/stop", app.withAdminChannel(app.postAdminStopHandler))
+	mux.HandleFunc("PUT /{channel}/admin/worker", app.withAdminChannel(app.putAdminWorkerHandler))
 	mux.HandleFunc("GET /{channel}/admin/membership", app.withAdminChannel(app.getAdminMembershipHandler))
 	mux.HandleFunc("POST /{channel}/admin/membership", app.withAdminChannel(app.postAdminMembershipHandler))
 	mux.HandleFunc("DELETE /{channel}/admin/membership", app.withAdminChannel(app.deleteAdminMembershipHandler))
@@ -90,6 +94,11 @@ func (app *App) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /admin/accounts/{id}/lockouts", app.withSiteAdmin(app.deleteSiteAccountLockoutsHandler))
 	mux.HandleFunc("DELETE /admin/accounts/{id}", app.withSiteAdmin(app.deleteSiteAccountHandler))
 	mux.HandleFunc("DELETE /admin/events/{id}", app.withSiteAdmin(app.deleteSiteEventHandler))
+	mux.HandleFunc("GET /admin/workers", app.withSiteAdmin(app.getSiteWorkersHandler))
+	mux.HandleFunc("POST /admin/workers/{id}/pause", app.withSiteAdmin(app.postSiteWorkerPauseHandler))
+	mux.HandleFunc("POST /admin/workers/{id}/resume", app.withSiteAdmin(app.postSiteWorkerResumeHandler))
+	mux.HandleFunc("DELETE /admin/workers/{id}", app.withSiteAdmin(app.deleteSiteWorkerHandler))
+	mux.HandleFunc("PUT /admin/channels/{channel}/worker", app.withSiteAdmin(app.putSiteChannelWorkerHandler))
 	mux.HandleFunc("POST /admin/registration", app.withSiteAdmin(app.postSiteRegistrationHandler))
 
 	// Accounts (bearer token; see handlers_auth.go). Registration and sign-in
@@ -173,6 +182,9 @@ func (app *App) apiKeyMiddleware(next http.HandlerFunc) http.HandlerFunc {
 		key := r.Header.Get("X-API-Key")
 		if subtle.ConstantTimeCompare([]byte(key), []byte(app.ApiKey)) != 1 {
 			http.Error(w, "Forbidden", http.StatusForbidden)
+			return
+		}
+		if !validWorkerHeader(w, r) {
 			return
 		}
 		next(w, r)

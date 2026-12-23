@@ -260,6 +260,10 @@ func createSchema(db *sql.DB) error {
 		return fmt.Errorf("error creating worker_restart_requests table: %w", err)
 	}
 
+	if err := createAssignmentTables(db); err != nil {
+		return err
+	}
+
 	// detected_broadcasts is live detection's write-once ledger. Detection
 	// mechanisms produce a LEVEL signal ("this channel is live right now") and
 	// re-observe the same broadcast on every poll; this table is what turns

@@ -1,0 +1,197 @@
+/* The look of both admin pages: neutral greys and the teal of the
+   live-transcript site. Colour beyond that means something needs attention. */
+:root {
+  color-scheme: dark;
+  --bg: #1a1a1a;
+  --surface: #232323;
+  --control: #2d2d2d;
+  --control-hover: #383838;
+  --line: #353535;
+  --line-strong: #4d4d4d;
+  --text: #ededed;
+  --muted: #a8a8a8;
+  --accent: #17786e;
+  --accent-hover: #12645b;
+  --accent-text: #63d3c8;
+  --danger: #ff8f86;
+  --danger-solid: #b3362c;
+  --danger-solid-hover: #c64438;
+  --warn: #edb75a;
+  --radius: 6px;
+}
+@media (prefers-color-scheme: light) {
+  :root {
+    color-scheme: light;
+    --bg: #ffffff;
+    --surface: #f4f5f5;
+    --control: #ffffff;
+    --control-hover: #ebeded;
+    --line: #dfe1e1;
+    --line-strong: #b9bdbd;
+    --text: #1d1f1f;
+    --muted: #5d6363;
+    --accent: #12645b;
+    --accent-hover: #0d4f48;
+    --accent-text: #12645b;
+    --danger: #b3261e;
+    --danger-solid: #b3261e;
+    --danger-solid-hover: #951d16;
+    --warn: #855400;
+  }
+}
+
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html { scrollbar-gutter: stable; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+}
+h1, h2, h3, p, ul, ol, dl, dd { margin: 0; padding: 0; }
+ul.list, ul.plain { list-style: none; }
+h1 { font-size: 22px; line-height: 1.3; font-weight: 650; }
+h2 { font-size: 17px; line-height: 1.35; font-weight: 650; }
+h2:focus { outline: none; }
+h3 { font-size: 15px; font-weight: 650; }
+a { color: var(--accent-text); text-underline-offset: 2px; }
+code, .mono { font-family: ui-monospace, "Cascadia Mono", Menlo, Consolas, monospace; font-size: 0.93em; }
+.muted { color: var(--muted); }
+.small { font-size: 13.5px; }
+.bad { color: var(--danger); }
+.warn { color: var(--warn); }
+:focus-visible { outline: 2px solid var(--accent-text); outline-offset: 2px; }
+
+/* Controls */
+button, .button, input, select, textarea { font: inherit; color: inherit; }
+button {
+  min-height: 36px;
+  padding: 6px 14px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  background: var(--control);
+  cursor: pointer;
+  white-space: nowrap;
+}
+button:hover:not(:disabled) { background: var(--control-hover); }
+button:disabled { opacity: 0.5; cursor: default; }
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+button.primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
+button.danger { color: var(--danger); }
+button.danger-solid { background: var(--danger-solid); border-color: var(--danger-solid); color: #fff; }
+button.danger-solid:hover:not(:disabled) { background: var(--danger-solid-hover); border-color: var(--danger-solid-hover); }
+button.quiet { background: none; border-color: transparent; padding-inline: 10px; }
+button.quiet:hover:not(:disabled) { background: var(--control-hover); }
+button.link { min-height: 0; padding: 0; border: 0; background: none; color: var(--accent-text); text-decoration: underline; text-underline-offset: 2px; white-space: normal; text-align: left; }
+button.link:hover:not(:disabled) { background: none; }
+input:not([type="checkbox"]), select, textarea {
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  background: var(--control);
+}
+input::placeholder { color: var(--muted); opacity: 1; }
+textarea { min-height: 72px; resize: vertical; }
+input[type="checkbox"] { width: 17px; height: 17px; margin: 3px 0 0; flex: none; accent-color: var(--accent); }
+.field { display: block; margin-top: 14px; }
+.field > span { display: block; margin-bottom: 4px; }
+.check { display: flex; gap: 10px; align-items: flex-start; margin-top: 14px; cursor: pointer; }
+.check small { display: block; font-size: 13.5px; color: var(--muted); }
+.inline-form { display: flex; gap: 8px; align-items: flex-end; flex-wrap: wrap; }
+.inline-form .field { flex: 1 1 220px; margin-top: 0; }
+
+/* Page */
+.page { max-width: 1120px; margin: 0 auto; padding: 22px 24px 72px; }
+.page-header { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.page-header h1 { overflow-wrap: anywhere; }
+nav.views { display: flex; gap: 22px; margin: 10px 0 24px; box-shadow: inset 0 -1px var(--line); overflow-x: auto; }
+nav.views a { padding: 8px 0; border-bottom: 2px solid transparent; color: var(--muted); text-decoration: none; white-space: nowrap; }
+nav.views a:hover { color: var(--text); }
+nav.views a:focus-visible { outline-offset: -2px; }
+nav.views a[aria-current] { color: var(--text); border-bottom-color: var(--accent-text); }
+.connection { margin: 0 0 20px; padding: 10px 14px; border-left: 3px solid var(--danger); background: var(--surface); }
+.page-footer { margin-top: 40px; padding-top: 14px; border-top: 1px solid var(--line); }
+
+/* Two columns: what is worked with on the left, what is looked up on the right. */
+.columns { display: grid; gap: 34px 44px; }
+.columns > * { min-width: 0; }
+@media (min-width: 900px) {
+  .columns { grid-template-columns: minmax(0, 1fr) 320px; }
+}
+
+/* Sections and their rows */
+.section-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 36px; margin-bottom: 6px; }
+.section-note { color: var(--muted); font-size: 13.5px; margin-bottom: 12px; }
+.empty { padding: 10px 0; color: var(--muted); }
+.row { display: flex; gap: 8px 16px; align-items: flex-start; justify-content: space-between; padding: 11px 0; border-top: 1px solid var(--line); }
+.row > .main { min-width: 0; flex: 1; overflow-wrap: anywhere; }
+.row .title { font-weight: 550; }
+.title a { color: inherit; text-decoration-color: var(--line-strong); }
+.title a:hover { color: var(--accent-text); }
+.row .meta { color: var(--muted); font-size: 13.5px; }
+.row .meta.bad { color: var(--danger); }
+.row .meta.warn { color: var(--warn); }
+.row > .actions { display: flex; gap: 4px; flex: none; margin: -6px -11px -6px 0; }
+.row.off .title { color: var(--muted); }
+.more { margin-top: 8px; }
+.aside .row { padding: 9px 0; }
+
+/* A state worth pointing out. Normal states are plain text. */
+.tag { display: inline-block; padding: 0 7px; border: 1px solid currentColor; border-radius: 4px; font-size: 13px; line-height: 1.5; font-weight: 550; vertical-align: 1px; white-space: nowrap; }
+.tag.on { color: #fff; background: var(--accent); border-color: var(--accent); }
+
+/* Help */
+.help { max-width: 760px; }
+.help details, .disclosure { border-top: 1px solid var(--line); }
+.help details:last-of-type { border-bottom: 1px solid var(--line); }
+summary { cursor: pointer; padding: 11px 0; font-weight: 550; }
+summary:hover { color: var(--accent-text); }
+.help .body { padding: 0 0 18px 18px; }
+.help .body > * + * { margin-top: 10px; }
+.help ol, .help ul { padding-left: 20px; }
+.help li + li { margin-top: 6px; }
+.help dt { font-weight: 550; }
+.help dd { color: var(--muted); }
+.help dd + dt { margin-top: 10px; }
+
+/* Log in */
+.login { max-width: 380px; margin: 14vh auto 0; padding: 0 24px 48px; }
+.login h1 { margin-bottom: 2px; }
+.login button { margin-top: 18px; }
+.form-error { margin-top: 10px; color: var(--danger); }
+
+/* Dialogs */
+dialog {
+  width: min(460px, calc(100vw - 32px));
+  max-height: calc(100vh - 32px);
+  padding: 22px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+}
+dialog::backdrop { background: rgba(0, 0, 0, 0.6); }
+dialog h2 { margin-bottom: 8px; }
+dialog p { white-space: pre-line; overflow-wrap: anywhere; }
+dialog .buttons { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; margin-top: 22px; }
+
+/* Messages after an action */
+.toasts { position: fixed; right: 20px; bottom: 20px; left: 20px; display: flex; flex-direction: column; align-items: flex-end; gap: 8px; pointer-events: none; z-index: 10; }
+.toast { display: flex; gap: 12px; align-items: flex-start; max-width: 440px; padding: 10px 14px; border: 1px solid var(--line-strong); border-radius: var(--radius); background: var(--surface); box-shadow: 0 2px 10px rgba(0, 0, 0, 0.25); pointer-events: auto; overflow-wrap: anywhere; }
+.toast.error { border-color: var(--danger); }
+.toast button { min-height: 0; padding: 0 4px; margin: 0 -6px 0 0; }
+
+@media (max-width: 600px) {
+  .page { padding: 16px 16px 64px; }
+  nav.views { gap: 18px; }
+  /* One button fits beside the text; more go below it. */
+  .row:has(> .actions > button + button), .row:has(> label), .manage .row { flex-wrap: wrap; }
+  .row:has(> .actions > button + button) > .main, .row:has(> label) > .main, .manage .row > .main { flex-basis: 100%; }
+  .row > .actions:has(button + button) { margin: 0 0 0 -11px; }
+}
+@media (pointer: coarse) {
+  button:not(.link), input:not([type="checkbox"]), select { min-height: 42px; }
+}
