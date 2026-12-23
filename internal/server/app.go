@@ -11,9 +11,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -36,12 +38,15 @@ import (
 
 // ChannelState holds the per-channel configuration and runtime state.
 type ChannelState struct {
-	Key             string
-	AdminKey        string
-	MembersName     string // archive-server channel name; empty disables membership-key admin
-	BaseMediaFolder string
-	NumPastStreams  int
-	Hub             *ws.Hub
+	Key         string
+	AdminKey    string
+	MembersName string // archive-server channel name; empty disables membership-key admin
+	// ConfigPreferredWorker is channels[].preferredWorker. An admin's choice
+	// overrides it (ChannelState.preferredWorker).
+	ConfigPreferredWorker string
+	BaseMediaFolder       string
+	NumPastStreams        int
+	Hub                   *ws.Hub
 
 	// feed orders the writes viewers are told about against new viewers'
 	// syncs, and holds the sync they share. See channelFeed.
@@ -50,6 +55,12 @@ type ChannelState struct {
 	syncMetrics metrics.WSSync
 	// capLogged rate-limits the log line for viewers refused at MaxConn.
 	capLogged logLimiter
+
+	// assignMu guards the channel's worker assignment, including the check
+	// that a write comes from the right worker. A stream's first line is
+	// written under it, so the stream cannot be given to another worker in
+	// the same moment. Taken inside the feed lock, never around it.
+	assignMu sync.Mutex
 
 	// AdminChangeCounter versions the admin-visible state of the channel for
 	// the GET /{channel}/admin/poll long poll. Bumped (via bumpAdminChange)
@@ -131,6 +142,13 @@ type App struct {
 	Version           string
 	BuildTime         string
 
+	// startTimeoutSeconds is workers.startTimeoutSeconds, or its default.
+	startTimeoutSeconds int64
+	// serverStart is when Init ran, in unix seconds. See assignInput.online.
+	serverStart int64
+	// unixNow is the clock worker assignment goes by; tests move it.
+	unixNow func() int64
+
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
@@ -192,6 +210,9 @@ func NewApp(cfg config.Config, st *store.Store, tempDir, version, buildTime stri
 		QueueMembersOnly:   cfg.LiveDetect.QueueMembersOnly,
 		Accounts:           cfg.Accounts,
 		authLimits:         newAuthLimits(cfg.Accounts),
+
+		startTimeoutSeconds: startTimeout(cfg.Workers),
+		unixNow:             func() int64 { return time.Now().Unix() },
 	}
 	app.ctx, app.cancel = context.WithCancel(context.Background())
 	app.clipLimits = newClipLimits(app.ctx, cfg.Clips)
@@ -217,8 +238,11 @@ func NewApp(cfg config.Config, st *store.Store, tempDir, version, buildTime stri
 			MembersName:     cc.MembersName,
 			BaseMediaFolder: filepath.Join(tempDir, cc.Name),
 			NumPastStreams:  cc.NumPastStreams,
-			Hub:             ws.NewHub(cc.Name, app.MaxConn),
-			syncMetrics:     metrics.WSSyncFor(cc.Name),
+
+			ConfigPreferredWorker: cc.PreferredWorker,
+
+			Hub:         ws.NewHub(cc.Name, app.MaxConn),
+			syncMetrics: metrics.WSSyncFor(cc.Name),
 		}
 		cs.AdminChangeCounter.Store(time.Now().UnixMilli())
 		app.Channels[cc.Name] = cs
@@ -326,6 +350,20 @@ func (app *App) Init(ctx context.Context) error {
 		metrics.InitKey(cs.Key)
 	}
 	app.restoreActiveStreams(ctx)
+
+	// Who has each channel is kept in the database, so a restart mid-stream
+	// changes nothing; only the gauges have to be put back.
+	app.serverStart = app.unixNow()
+	for _, cs := range app.Channels {
+		a, err := app.Store.GetAssignment(ctx, cs.Key)
+		if err != nil {
+			return fmt.Errorf("get the assignment of %s: %w", cs.Key, err)
+		}
+		if a.WorkerID != "" {
+			preferred, _ := cs.preferredWorker(a)
+			metrics.SetChannelWorker(cs.Key, a.WorkerID, preferred != "" && a.WorkerID != preferred)
+		}
+	}
 	return nil
 }
 
@@ -425,6 +463,11 @@ func (app *App) Close() error {
 	return nil
 }
 
+// channelKeys returns every configured channel's key, sorted.
+func (app *App) channelKeys() []string {
+	return slices.Sorted(maps.Keys(app.Channels))
+}
+
 // goBackground starts a tracked background task, unless the app is shutting
 // down. It returns whether the task was started.
 //
@@ -452,12 +495,14 @@ func (app *App) goBackground(fn func()) bool {
 // Discord bot (and any future announcement source) queues work through this
 // single entry point.
 func (app *App) QueueIncomingStream(ctx context.Context, channelKey, url string) error {
-	if _, ok := app.Channels[channelKey]; !ok {
+	cs, ok := app.Channels[channelKey]
+	if !ok {
 		return fmt.Errorf("unknown channel %q", channelKey)
 	}
 	if err := app.Store.UpsertIncomingStream(ctx, channelKey, url, time.Now().Unix()); err != nil {
 		return err
 	}
+	app.noteQueued(ctx, cs)
 	app.bumpAdminChange(channelKey)
 	return nil
 }

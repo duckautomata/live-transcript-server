@@ -723,6 +723,14 @@ func (d *Client) NotifyLiveDetectCallbackBlocked(blocked []string) {
 	})
 }
 
+// workerPrefix starts an alert with the worker it is about, if it has a name.
+func workerPrefix(worker string) string {
+	if worker == "" {
+		return ""
+	}
+	return fmt.Sprintf("**%s:** ", worker)
+}
+
 // NotifyCookiesInvalid alerts that the worker's YouTube cookies have stopped
 // authenticating, so yt-dlp is scraping anonymously and streams may silently
 // read as offline. It needs a human to mint a new jar from the burner account,
@@ -730,11 +738,13 @@ func (d *Client) NotifyLiveDetectCallbackBlocked(blocked []string) {
 //
 // Fired once on the healthy->degraded transition. The alerted flag is
 // persisted, so a server redeploy mid-outage does not re-ping the operator.
-func (d *Client) NotifyCookiesInvalid(state, reason string, since int64) {
+//
+// worker is the worker's name, or empty for one that does not have one.
+func (d *Client) NotifyCookiesInvalid(worker, state, reason string, since int64) {
 	if d == nil || d.WebhookURL == "" {
 		return
 	}
-	detail := "The worker's YouTube cookies are no longer authenticating, so yt-dlp is falling back to " +
+	detail := workerPrefix(worker) + "The worker's YouTube cookies are no longer authenticating, so yt-dlp is falling back to " +
 		"anonymous scraping. Streams may read as offline and go uncaptured.\n" +
 		"**Fix:** export a fresh cookies.txt from the burner account and redeploy the worker."
 	if reason != "" {
@@ -761,11 +771,11 @@ func (d *Client) NotifyCookiesInvalid(state, reason string, since int64) {
 
 // NotifyCookiesRecovered announces that the worker's YouTube cookies are
 // authenticating again, sent once after a prior invalid alert.
-func (d *Client) NotifyCookiesRecovered(downFor time.Duration) {
+func (d *Client) NotifyCookiesRecovered(worker string, downFor time.Duration) {
 	if d == nil || d.WebhookURL == "" {
 		return
 	}
-	description := "The worker's YouTube cookies are authenticating again."
+	description := workerPrefix(worker) + "The worker's YouTube cookies are authenticating again."
 	if downFor > 0 {
 		description += fmt.Sprintf("\nDegraded for: %s", downFor.Round(time.Second))
 	}
@@ -783,4 +793,66 @@ func (d *Client) NotifyCookiesRecovered(downFor time.Duration) {
 			},
 		},
 	})
+}
+
+// workerAlert posts an alert about the workers to the operator, with a ping.
+func (d *Client) workerAlert(title, description string, color int) {
+	if d == nil || d.WebhookURL == "" {
+		return
+	}
+	go d.send(map[string]any{
+		"content": d.NotifyPing,
+		"embeds": []map[string]any{
+			{
+				"title":       title,
+				"description": truncate(description, maxEmbedDescription),
+				"color":       color,
+				"timestamp":   time.Now().Format(time.RFC3339),
+				"footer": map[string]string{
+					"text": fmt.Sprintf("Version: %s", d.Version),
+				},
+			},
+		},
+	})
+}
+
+// maxEmbedDescription is Discord's limit on an embed's description.
+const maxEmbedDescription = 4096
+
+// NotifyStreamMoved reports that a live stream went to another worker because
+// the first one had produced no line. why completes "worker X ...".
+func (d *Client) NotifyStreamMoved(channelKey, stream, from, to, why string) {
+	if from == "" {
+		from = "none"
+	}
+	d.workerAlert("Stream Moved to Backup Worker",
+		fmt.Sprintf("**%s** is live and is now on **%s**.\n**%s** %s.\n%s", channelKey, to, from, why, stream), 16744448) // Orange
+}
+
+// NotifyStreamFailed reports that no worker could start a live stream, so it is
+// marked as offline. why has a sentence about each worker.
+func (d *Client) NotifyStreamFailed(channelKey, stream string, why []string) {
+	d.workerAlert("Stream Is Not Being Captured",
+		fmt.Sprintf("**%s** is live, but no worker can start it, so it is marked as offline.\n%s\nIt starts once one of them recovers, or with **Restart worker** on the admin page.\n%s",
+			channelKey, strings.Join(why, "\n"), stream), 15158332) // Red
+}
+
+// NotifyWorkerDown reports a worker going offline: which of its channels
+// another worker has taken, and which have nobody.
+func (d *Client) NotifyWorkerDown(worker string, lastSeen int64, moved, waiting []string) {
+	text := fmt.Sprintf("**%s** has stopped reporting.\nLast seen: %s ago", worker, time.Since(time.Unix(lastSeen, 0)).Round(time.Second))
+	if len(moved) > 0 {
+		text += "\n**On another worker:** " + strings.Join(moved, ", ")
+	}
+	color := 16744448 // Orange
+	if len(waiting) > 0 {
+		text += "\n**Not covered:** " + strings.Join(waiting, ", ")
+		color = 15158332 // Red
+	}
+	d.workerAlert("Worker Offline", text, color)
+}
+
+// NotifyWorkerBack reports a worker being up again, once after NotifyWorkerDown.
+func (d *Client) NotifyWorkerBack(worker string) {
+	d.workerAlert("Worker Back Online", fmt.Sprintf("**%s** is reporting again.", worker), 3066993) // Green
 }

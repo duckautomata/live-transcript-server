@@ -691,7 +691,7 @@ func TestAdminDeleteStreamRejectsLive(t *testing.T) {
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("live delete: status=%d want 409, body=%s", rec.Code, rec.Body.String())
 	}
-	if !strings.Contains(rec.Body.String(), "Stop current stream") {
+	if !strings.Contains(rec.Body.String(), "Stop stream") {
 		t.Errorf("error body should mention the recommended action; got: %s", rec.Body.String())
 	}
 
@@ -792,6 +792,16 @@ func TestAdminUIServesPage(t *testing.T) {
 	for _, want := range []string{"Admin · Live Transcript", "channel-name", "X-Admin-Key"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("UI body missing %q", want)
+		}
+	}
+
+	// Both pages carry the stylesheet and script they share.
+	for path, page := range map[string]string{"/doki/ui": body, "/admin/ui": adminReq(t, mux, http.MethodGet, "/admin/ui", "", nil).Body.String()} {
+		if !strings.Contains(page, adminSharedCSS) || !strings.Contains(page, adminSharedJS) {
+			t.Errorf("%s lacks the shared stylesheet or script", path)
+		}
+		if strings.Contains(page, "/* shared:") {
+			t.Errorf("%s has a placeholder left", path)
 		}
 	}
 

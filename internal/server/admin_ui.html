@@ -1,2244 +1,827 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
-<meta charset="UTF-8" />
+<meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="robots" content="noindex, nofollow" />
 <title>Admin · Live Transcript</title>
-<!-- Inlined SVG favicon (gear/cog admin mark on a dark tile). Inlined as a data
-     URI so it needs no extra server route and works under a reverse-proxy
-     subpath, where a root /favicon.ico request would 404. -->
-<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%230b1220'/><g fill='%2338bdf8'><rect x='14.3' y='1.8' width='3.4' height='6.4' rx='1'/><rect x='14.3' y='1.8' width='3.4' height='6.4' rx='1' transform='rotate(45 16 16)'/><rect x='14.3' y='1.8' width='3.4' height='6.4' rx='1' transform='rotate(90 16 16)'/><rect x='14.3' y='1.8' width='3.4' height='6.4' rx='1' transform='rotate(135 16 16)'/><rect x='14.3' y='1.8' width='3.4' height='6.4' rx='1' transform='rotate(180 16 16)'/><rect x='14.3' y='1.8' width='3.4' height='6.4' rx='1' transform='rotate(225 16 16)'/><rect x='14.3' y='1.8' width='3.4' height='6.4' rx='1' transform='rotate(270 16 16)'/><rect x='14.3' y='1.8' width='3.4' height='6.4' rx='1' transform='rotate(315 16 16)'/><circle cx='16' cy='16' r='8.5'/></g><circle cx='16' cy='16' r='3.6' fill='%230b1220'/></svg>" />
+<style>/* shared:css */</style>
 <style>
-  :root {
-    /* Dark theme (default). Overridden by the light-mode media query below
-       when the user's OS reports prefers-color-scheme: light. */
-    --bg: #0b1220;
-    --bg-elev: #131c2e;
-    --bg-elev-2: #1a2538;
-    --border: #243049;
-    --border-strong: #364866;
-    --text: #e6eaf2;
-    --text-muted: #8b95a8;
-    --text-faint: #5b6679;
-    --accent: #38bdf8;
-    --accent-hover: #7dd3fc;
-    --on-accent: #001624;
-    --success: #34d399;
-    --danger: #f87171;
-    --danger-hover: #fca5a5;
-    --on-danger: #1a0606;
-    --warning: #fbbf24;
-    --shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
-    --radius: 10px;
-    --radius-sm: 6px;
-    --gap: 16px;
-  }
+  /* The one framed part of the page: what the channel is doing right now. */
+  .now { padding: 20px 22px 22px; border-radius: 8px; background: var(--surface); }
+  .now h2 { font-size: 20px; overflow-wrap: anywhere; }
+  .now h2 .tag { margin-right: 6px; }
+  .now .meta { color: var(--muted); }
+  .now p + p, .now p + ul, .now ul + p { margin-top: 8px; }
+  .now ul { padding-left: 20px; }
+  .now .buttons { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 18px; }
+  .now .notices { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--line); }
+  .now .notices > p { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; }
 
-  @media (prefers-color-scheme: light) {
-    :root {
-      --bg: #f5f7fa;
-      --bg-elev: #ffffff;
-      --bg-elev-2: #eef1f5;
-      --border: #e1e6ec;
-      --border-strong: #cbd2db;
-      --text: #1a2538;
-      --text-muted: #5b6679;
-      --text-faint: #8b95a8;
-      --accent: #0284c7;
-      --accent-hover: #0369a1;
-      --on-accent: #ffffff;
-      --success: #059669;
-      --danger: #dc2626;
-      --danger-hover: #b91c1c;
-      --on-danger: #ffffff;
-      --warning: #d97706;
-      --shadow: 0 4px 16px rgba(15, 23, 42, 0.08);
-    }
+  /* The workers sit beside the page's work on a wide screen, and between the
+     queue and the past streams on a narrow one. */
+  @media (min-width: 900px) {
+    #view-streams { grid-template-areas: "now side" "queue side" "past side"; grid-template-rows: auto auto 1fr; }
+    #now { grid-area: now; }
+    #queue { grid-area: queue; }
+    #workers { grid-area: side; }
+    #past { grid-area: past; }
+    #view-notifications > .aside { grid-area: 1 / 2; }
+    #view-notifications > .main-column { grid-area: 1 / 1; }
   }
-
-  * { box-sizing: border-box; }
-
-  html, body {
-    margin: 0;
-    padding: 0;
-    background: var(--bg);
-    color: var(--text);
-    font-family: system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-    font-size: 14px;
-    line-height: 1.5;
-    min-height: 100vh;
-  }
-
-  code, .mono {
-    font-family: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
-    font-size: 0.9em;
-  }
-
-  .container {
-    max-width: 980px;
-    margin: 0 auto;
-    padding: 32px 20px 80px;
-  }
-
-  /* Header */
-  header.page-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    margin-bottom: 28px;
-    flex-wrap: wrap;
-    gap: 12px;
-  }
-  .title-block h1 {
-    margin: 0;
-    font-size: 28px;
-    font-weight: 700;
-    letter-spacing: -0.02em;
-  }
-  .title-block .subtitle {
-    color: var(--text-muted);
-    font-size: 13px;
-    margin-top: 2px;
-  }
-  .auth-strip {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
-  .auth-strip .auth-status {
-    color: var(--text-muted);
-    font-size: 12px;
-    padding: 4px 10px;
-    background: var(--bg-elev);
-    border: 1px solid var(--border);
-    border-radius: 999px;
-  }
-  .auth-strip .auth-status.ok { color: var(--success); border-color: rgba(52, 211, 153, 0.3); }
-  .auth-strip .auth-status.bad { color: var(--danger); border-color: rgba(248, 113, 113, 0.3); }
-
-  /* Stat cards row */
-  .stats {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-    gap: var(--gap);
-    margin-bottom: var(--gap);
-  }
-  .stat {
-    background: var(--bg-elev);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    padding: 16px;
-  }
-  .stat .label {
-    color: var(--text-muted);
-    font-size: 11px;
-    text-transform: uppercase;
-    letter-spacing: 0.06em;
-    margin-bottom: 6px;
-  }
-  .stat .value {
-    font-size: 20px;
-    font-weight: 600;
-  }
-  .stat .meta {
-    color: var(--text-muted);
-    font-size: 12px;
-    margin-top: 4px;
-  }
-  .stat .dot {
-    display: inline-block;
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    background: var(--text-faint);
-    margin-right: 6px;
-    vertical-align: middle;
-  }
-  .stat .dot.online { background: var(--success); box-shadow: 0 0 0 4px rgba(52, 211, 153, 0.15); }
-  .stat .dot.offline { background: var(--danger); }
-  .stat .dot.warn { background: var(--warning); box-shadow: 0 0 0 4px rgba(251, 191, 36, 0.15); }
-
-  /* Tabs */
-  .tabs {
-    display: flex;
-    gap: 4px;
-    margin-bottom: var(--gap);
-    border-bottom: 1px solid var(--border);
-  }
-  button.tab-btn {
-    background: transparent;
-    border: none;
-    border-bottom: 2px solid transparent;
-    border-radius: 0;
-    color: var(--text-muted);
-    padding: 10px 16px;
-    font-weight: 500;
-    margin-bottom: -1px;
-  }
-  button.tab-btn:hover:not(:disabled) {
-    background: transparent;
-    border-color: transparent;
-    border-bottom-color: var(--border-strong);
-    color: var(--text);
-  }
-  button.tab-btn.active {
-    color: var(--accent);
-    border-bottom-color: var(--accent);
-  }
-  .tab-panel { display: none; }
-  .tab-panel.active { display: block; }
-
-  /* Cards */
-  .card {
-    background: var(--bg-elev);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    margin-bottom: var(--gap);
-    overflow: hidden;
-  }
-  .card-header {
-    padding: 14px 20px;
-    border-bottom: 1px solid var(--border);
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-  }
-  .card-header h2 {
-    margin: 0;
-    font-size: 15px;
-    font-weight: 600;
-    letter-spacing: 0.01em;
-  }
-  .card-header .badge {
-    color: var(--text-muted);
-    font-size: 12px;
-  }
-  .restart-status-wrap {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
-  .card-body { padding: 8px 0; }
-
-  /* List rows */
-  .row {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    padding: 12px 20px;
-    border-bottom: 1px solid var(--border);
-  }
-  .row:last-child { border-bottom: none; }
-  .row:hover { background: var(--bg-elev-2); }
-  .row .row-main {
-    flex: 1;
-    min-width: 0;
-  }
-  .row .row-title {
-    font-weight: 500;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .row .row-meta {
-    color: var(--text-muted);
-    font-size: 12px;
-    margin-top: 2px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .row .row-actions {
-    display: flex;
-    gap: 6px;
-    flex-shrink: 0;
-    align-items: center;
-  }
-  .row .row-actions .row-hint {
-    font-size: 12px;
-    color: var(--text-muted);
-    font-style: italic;
-  }
-
-  .empty {
-    padding: 24px 20px;
-    color: var(--text-muted);
-    text-align: center;
-    font-size: 13px;
-  }
-
-  /* Live badge */
-  .pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    padding: 2px 8px;
-    border-radius: 999px;
-    font-size: 11px;
-    font-weight: 600;
-    letter-spacing: 0.04em;
-    text-transform: uppercase;
-  }
-  .pill.live { background: rgba(248, 113, 113, 0.12); color: var(--danger); border: 1px solid rgba(248, 113, 113, 0.3); }
-  .pill.live::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--danger); animation: pulse 1.4s infinite; }
-  .pill.past { background: rgba(139, 149, 168, 0.12); color: var(--text-muted); border: 1px solid var(--border-strong); }
-  .pill.warning { background: rgba(251, 191, 36, 0.12); color: var(--warning); border: 1px solid rgba(251, 191, 36, 0.3); }
-  @keyframes pulse {
-    0%, 100% { opacity: 1; }
-    50% { opacity: 0.4; }
-  }
-
-  /* Buttons */
-  button, .btn {
-    font: inherit;
-    cursor: pointer;
-    border: 1px solid var(--border-strong);
-    background: var(--bg-elev-2);
-    color: var(--text);
-    padding: 7px 14px;
-    border-radius: var(--radius-sm);
-    transition: background 0.12s, border-color 0.12s, color 0.12s;
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-  }
-  button:hover:not(:disabled), .btn:hover:not(:disabled) {
-    background: var(--bg-elev);
-    border-color: var(--accent);
-  }
-  button:disabled, .btn:disabled {
-    opacity: 0.5;
-    cursor: not-allowed;
-  }
-  button.primary { background: var(--accent); color: var(--on-accent); border-color: var(--accent); font-weight: 600; }
-  button.primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
-  button.danger { background: transparent; color: var(--danger); border-color: rgba(248, 113, 113, 0.4); }
-  button.danger:hover:not(:disabled) { background: rgba(248, 113, 113, 0.1); color: var(--danger-hover); border-color: var(--danger); }
-  button.danger-solid { background: var(--danger); color: var(--on-danger); border-color: var(--danger); font-weight: 600; }
-  button.danger-solid:hover:not(:disabled) { background: var(--danger-hover); border-color: var(--danger-hover); }
-  button.ghost { background: transparent; border-color: transparent; color: var(--text-muted); padding: 4px 8px; }
-  button.ghost:hover:not(:disabled) { color: var(--text); background: var(--bg-elev-2); border-color: var(--border); }
-  button.small { padding: 4px 10px; font-size: 12px; }
-
-  /* Add-incoming form */
-  .add-row {
-    display: flex;
-    gap: 8px;
-    padding: 14px 20px;
-    border-top: 1px solid var(--border);
-    background: var(--bg-elev-2);
-  }
-  .add-row input {
-    flex: 1;
-    background: var(--bg);
-    border: 1px solid var(--border-strong);
-    color: var(--text);
-    padding: 8px 12px;
-    border-radius: var(--radius-sm);
-    font: inherit;
-  }
-  .add-row input:focus {
-    outline: none;
-    border-color: var(--accent);
-  }
-
-  /* Worker control card body */
-  .control-body {
-    padding: 16px 20px;
-    display: flex;
-    flex-wrap: wrap;
-    gap: 10px;
-    align-items: center;
-  }
-  .control-body .restart-info {
-    flex: 1;
-    color: var(--text-muted);
-    font-size: 12px;
-  }
-
-  /* Modal */
-  .modal-backdrop {
-    position: fixed;
-    inset: 0;
-    background: rgba(0, 0, 0, 0.65);
-    display: none;
-    align-items: center;
-    justify-content: center;
-    z-index: 100;
-    backdrop-filter: blur(2px);
-  }
-  .modal-backdrop.show { display: flex; }
-  .modal {
-    background: var(--bg-elev);
-    border: 1px solid var(--border-strong);
-    border-radius: var(--radius);
-    box-shadow: var(--shadow);
-    width: min(440px, 92vw);
-    padding: 24px;
-  }
-  .modal h3 { margin: 0 0 8px; font-size: 16px; }
-  /* pre-line so a confirm message can separate its warning into its own
-     paragraph with a plain "\n\n" (the text is set via textContent). */
-  .modal p { color: var(--text-muted); margin: 0 0 20px; white-space: pre-line; }
-  .modal .field-label {
-    display: block;
-    font-size: 12px;
-    color: var(--text-muted);
-    margin-bottom: 6px;
-  }
-  .modal .field-hint {
-    font-size: 12px;
-    color: var(--text-muted);
-    margin: -8px 0 16px;
-  }
-  .modal .field-hint.warn { color: var(--warning); }
-  .modal select,
-  .modal input[type="datetime-local"],
-  .modal input[type="password"], .modal input[type="text"], .modal input[type="url"] {
-    width: 100%;
-    background: var(--bg);
-    border: 1px solid var(--border-strong);
-    color: var(--text);
-    padding: 10px 12px;
-    border-radius: var(--radius-sm);
-    font: inherit;
-    margin-bottom: 16px;
-  }
-  .modal input:focus { outline: none; border-color: var(--accent); }
-  .modal-checkbox {
-    display: none;
-    align-items: flex-start;
-    gap: 10px;
-    padding: 12px 14px;
-    background: var(--bg);
-    border: 1px solid var(--border-strong);
-    border-radius: var(--radius-sm);
-    margin-bottom: 16px;
-    cursor: pointer;
-  }
-  .modal-checkbox.show { display: flex; }
-  .modal-checkbox input { margin-top: 3px; flex-shrink: 0; }
-  .modal-checkbox .check-text { flex: 1; }
-  .modal-checkbox .check-text strong { display: block; font-size: 13px; }
-  .modal-checkbox .check-text .hint { display: block; color: var(--text-muted); font-size: 12px; margin-top: 4px; }
-  .modal .actions {
-    display: flex;
-    gap: 8px;
-    justify-content: flex-end;
-  }
-
-  /* Toasts */
-  .toasts {
-    position: fixed;
-    bottom: 20px;
-    right: 20px;
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    z-index: 200;
-    pointer-events: none;
-  }
-  .toast {
-    background: var(--bg-elev);
-    border: 1px solid var(--border-strong);
-    border-left: 3px solid var(--accent);
-    border-radius: var(--radius-sm);
-    padding: 10px 16px;
-    box-shadow: var(--shadow);
-    pointer-events: auto;
-    min-width: 240px;
-    animation: slidein 0.18s ease-out;
-  }
-  .toast.success { border-left-color: var(--success); }
-  .toast.error { border-left-color: var(--danger); }
-  @keyframes slidein {
-    from { opacity: 0; transform: translateX(20px); }
-    to { opacity: 1; transform: translateX(0); }
-  }
-
-  /* Utility */
-  .url-text {
-    word-break: break-all;
-    font-family: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
-    font-size: 12px;
-  }
-  .stream-id { color: var(--text-faint); font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12px; }
-
-  /* Guide tab */
-  .guide-body { padding: 16px 20px; font-size: 13px; }
-  .guide-body p { margin: 0 0 12px; }
-  .guide-body p:last-child { margin-bottom: 0; }
-  .guide-body ol, .guide-body ul { margin: 0 0 12px; padding-left: 20px; }
-  .guide-body ol:last-child, .guide-body ul:last-child { margin-bottom: 0; }
-  .guide-body li { margin-bottom: 6px; }
-  .guide-body li:last-child { margin-bottom: 0; }
-  .guide-note { color: var(--text-muted); }
-  .guide-dl + .guide-note { margin-top: 16px; }
-  .guide-dl { margin: 0; }
-  .guide-dl dt { font-weight: 600; }
-  .guide-dl dd { margin: 2px 0 12px; color: var(--text-muted); }
-  .guide-dl dd:last-child { margin-bottom: 0; }
-
-  /* Notifications tab */
-  .pill.active { background: rgba(52, 211, 153, 0.12); color: var(--success); border: 1px solid rgba(52, 211, 153, 0.3); }
-  .chips { display: inline-flex; gap: 4px; flex-wrap: wrap; vertical-align: middle; margin-left: 6px; }
-  .chip {
-    display: inline-flex;
-    align-items: center;
-    padding: 1px 8px;
-    border-radius: 999px;
-    font-size: 11px;
-    font-weight: 600;
-    letter-spacing: 0.02em;
-    border: 1px solid var(--border-strong);
-    background: var(--bg-elev-2);
-    color: var(--text-muted);
-    white-space: nowrap;
-  }
-  .chip.trig-live { color: var(--danger); border-color: rgba(248, 113, 113, 0.4); background: rgba(248, 113, 113, 0.1); }
-  .chip.trig-scheduled { color: var(--warning); border-color: rgba(251, 191, 36, 0.4); background: rgba(251, 191, 36, 0.1); }
-  .chip.trig-upload { color: var(--accent); border-color: rgba(56, 189, 248, 0.4); background: rgba(56, 189, 248, 0.1); }
-  .chip.trig-short { color: #c084fc; border-color: rgba(192, 132, 252, 0.4); background: rgba(192, 132, 252, 0.1); }
-  .chip.plat-youtube { color: #f87171; }
-  .chip.plat-twitch { color: #a78bfa; }
-  .chip-btn { cursor: pointer; font-family: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace; font-weight: 500; }
-  .chip-btn:hover { border-color: var(--accent); color: var(--text); }
-  .status-pill {
-    display: inline-flex;
-    padding: 1px 8px;
-    border-radius: 999px;
-    font-size: 11px;
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    border: 1px solid var(--border-strong);
-    color: var(--text-muted);
-  }
-  .status-pill.st-sent { color: var(--success); border-color: rgba(52, 211, 153, 0.35); background: rgba(52, 211, 153, 0.1); }
-  .status-pill.st-partial { color: var(--warning); border-color: rgba(251, 191, 36, 0.35); background: rgba(251, 191, 36, 0.1); }
-  .status-pill.st-failed { color: var(--danger); border-color: rgba(248, 113, 113, 0.35); background: rgba(248, 113, 113, 0.1); }
-  .status-pill.st-suppressed { color: var(--text-muted); }
-  .status-pill.st-test { color: var(--accent); border-color: rgba(56, 189, 248, 0.35); background: rgba(56, 189, 248, 0.1); }
-  .row.row-paused .row-title { color: var(--text-muted); }
-  .row .row-error { color: var(--danger); white-space: normal; }
-  .row .row-meta.wrap { white-space: normal; }
-  .form-error {
-    margin: 0 20px 12px;
-    padding: 10px 14px;
-    border: 1px solid rgba(248, 113, 113, 0.4);
-    background: rgba(248, 113, 113, 0.08);
-    color: var(--danger);
-    border-radius: var(--radius-sm);
-    font-size: 13px;
-    white-space: pre-line;
-  }
-  .row .row-title .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--text-faint); margin-right: 8px; vertical-align: middle; }
-  .row .row-title .dot.online { background: var(--success); }
-  .row .row-title .dot.offline { background: var(--danger); }
-  .row .row-title .dot.warn { background: var(--warning); }
-  .leg-state { color: var(--text-muted); font-size: 12px; margin-left: 6px; }
-
-  /* Manual YouTube controls under the legs list: the add-row form, allowed
-     to wrap so the two buttons drop below the input on a phone, and a result
-     area that reuses the row styles and only takes space when it has
-     something to say. */
-  .add-row.wrap { flex-wrap: wrap; }
-  .add-row.wrap input { min-width: 200px; }
-  .ld-manual-result:empty { display: none; }
-  .ld-manual-result { border-top: 1px solid var(--border); padding-top: 12px; }
-  .ld-manual-result .row { border-bottom: none; padding-top: 0; }
-  /* The chips are the answer (hidden from discovery, members-only), so the
-     title wraps here instead of being cut off with an ellipsis. */
-  .ld-manual-result .row-title { white-space: normal; }
-  .ld-manual-result .form-error { margin-top: 0; }
-  .row-title a { color: var(--text); text-decoration: none; }
-  .row-title a:hover { color: var(--accent); text-decoration: underline; }
-
-  /* Responsive */
-  @media (max-width: 600px) {
-    .container { padding: 20px 14px 80px; }
-    .row { flex-wrap: wrap; }
-    .row .row-actions { width: 100%; justify-content: flex-end; }
-  }
+  .stack > * + * { margin-top: 34px; }
+  .lines > * + * { margin-top: 6px; }
+  #check-result:not(:empty) { margin-top: 14px; }
+  #check-result .buttons { margin-top: 8px; }
+  #sources { margin-top: 12px; border-bottom: 1px solid var(--line); }
+  #sources .row:first-child { border-top: 0; padding-top: 0; }
+  #view-membership { max-width: 640px; }
+  #view-membership .buttons { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 18px; }
 </style>
 </head>
 <body>
 
-<div class="container">
+<main id="login" class="login" hidden>
+  <h1 class="channel-name"></h1>
+  <p class="muted">Channel admin</p>
+  <form id="login-form">
+    <label class="field"><span>Admin key</span><input type="password" id="login-key" autocomplete="off" required /></label>
+    <label class="check"><input type="checkbox" id="login-keep" checked /><span>Stay logged in on this browser<small>Untick it on a shared computer.</small></span></label>
+    <p class="form-error" id="login-error" role="alert" hidden></p>
+    <button type="submit" class="primary">Log in</button>
+  </form>
+</main>
+
+<div id="app" class="page" hidden>
   <header class="page-header">
-    <div class="title-block">
-      <h1 id="channel-name">…</h1>
-      <div class="subtitle">Live transcript admin panel</div>
-    </div>
-    <div class="auth-strip">
-      <span id="auth-status" class="auth-status">unauthenticated</span>
-      <button id="logout-btn" class="ghost small" style="display:none">Logout</button>
-    </div>
+    <h1 class="channel-name"></h1>
+    <button type="button" id="logout" class="quiet">Log out</button>
   </header>
-
-  <nav class="tabs">
-    <button id="tab-worker-btn" class="tab-btn active" type="button">Worker &amp; streams</button>
-    <button id="tab-notify-btn" class="tab-btn" type="button">Notifications</button>
-    <button id="tab-membership-btn" class="tab-btn" type="button" style="display:none">Membership keys</button>
-    <button id="tab-guide-btn" class="tab-btn" type="button">Guide</button>
+  <nav class="views" aria-label="Views">
+    <a href="#streams">Streams</a>
+    <a href="#notifications">Notifications</a>
+    <a href="#membership" hidden>Membership keys</a>
+    <a href="#help">Help</a>
   </nav>
+  <p id="connection" class="connection" role="alert" hidden></p>
 
-  <div id="tab-worker" class="tab-panel active">
-  <section class="stats">
-    <div class="stat">
-      <div class="label">Worker</div>
-      <div class="value" id="worker-status"><span class="dot offline"></span>,</div>
-      <div class="meta" id="worker-meta">…</div>
-    </div>
-    <div class="stat">
-      <div class="label">Discord bot</div>
-      <div class="value" id="discord-status"><span class="dot"></span>,</div>
-      <div class="meta" id="discord-meta">…</div>
-    </div>
-    <div class="stat">
-      <div class="label">Connected clients</div>
-      <div class="value" id="client-count">,</div>
-      <div class="meta">via WebSocket</div>
-    </div>
-    <div class="stat">
-      <div class="label">Server</div>
-      <div class="value mono" id="server-version">,</div>
-      <div class="meta" id="server-build">…</div>
-    </div>
-  </section>
+  <main id="content" hidden>
 
-  <div class="card">
-    <div class="card-header">
-      <h2>Streams</h2>
-      <span class="badge" id="streams-count">0 stored</span>
-    </div>
-    <div class="card-body" id="streams-body">
-      <div class="empty">Loading…</div>
-    </div>
-  </div>
+  <div id="view-streams" class="columns">
+    <section id="now" class="now" aria-label="Now"></section>
 
-  <div class="card">
-    <div class="card-header">
-      <h2>Incoming queue</h2>
-      <span class="badge" id="incoming-count">0 queued</span>
-    </div>
-    <div class="card-body" id="incoming-body">
-      <div class="empty">Loading…</div>
-    </div>
-    <form class="add-row" id="add-incoming-form">
-      <input type="url" id="add-incoming-input" placeholder="https://twitch.tv/… or https://www.youtube.com/…" required />
-      <button type="submit" class="primary">Add</button>
-    </form>
-  </div>
-
-  <div class="card">
-    <div class="card-header">
-      <h2>Worker controls</h2>
-      <div class="restart-status-wrap">
-        <span class="badge" id="restart-status">no restart pending</span>
-        <button id="cancel-restart-btn" class="ghost small" style="display:none" type="button">Cancel</button>
+    <section id="queue">
+      <div class="section-head">
+        <h2 tabindex="-1">Queue</h2>
+        <button type="button" id="clear-queue" class="quiet" data-action="clear-queue" hidden>Remove all</button>
       </div>
-    </div>
-    <div class="control-body">
-      <div class="restart-info">
-        <strong>Restart</strong> sets a flag the worker reads on its next poll. Use it to recycle without affecting the queue.
-        <br/>
-        <strong>Stop current stream</strong> clears the entire queue <em>and</em> sets the restart flag. Use when you want the worker to stop whatever it's doing right now.
-      </div>
-      <button id="restart-btn" class="primary">Restart worker</button>
-      <button id="stop-btn" class="danger-solid">Stop current stream</button>
-    </div>
-  </div>
-  </div><!-- /#tab-worker -->
-
-  <!-- Notifications: the operator's read-only view of the audience-facing side
-       of live detection. Notification events are created and edited on the
-       live-transcript site by their owners; this tab lists them (owners named,
-       webhooks masked), shows the delivery log and detections, and can delete
-       one for moderation. -->
-  <div id="tab-notify" class="tab-panel">
-
-  <section class="stats">
-    <div class="stat">
-      <div class="label">Live detection</div>
-      <div class="value" id="ld-status"><span class="dot"></span>…</div>
-      <div class="meta" id="ld-meta">…</div>
-    </div>
-    <div class="stat">
-      <div class="label">Worker queue</div>
-      <div class="value" id="ld-mode"><span class="dot"></span>…</div>
-      <div class="meta" id="ld-mode-meta">…</div>
-    </div>
-    <div class="stat">
-      <div class="label">Notification events</div>
-      <div class="value" id="notify-stat-count">…</div>
-      <div class="meta" id="notify-stat-meta">…</div>
-    </div>
-    <div class="stat">
-      <div class="label">Operator feed</div>
-      <div class="value" id="notify-operator"><span class="dot"></span>…</div>
-      <div class="meta" id="notify-operator-meta">…</div>
-    </div>
-  </section>
-
-  <div class="card">
-    <div class="card-header">
-      <h2>Notification events</h2>
-      <span class="badge" id="notify-count">0 events</span>
-    </div>
-    <div class="card-body" id="notify-events-body">
-      <div class="empty">Loading…</div>
-    </div>
-  </div>
-
-  <div class="card">
-    <div class="card-header">
-      <h2>Recent deliveries</h2>
-      <div class="restart-status-wrap">
-        <span class="badge" id="notify-log-count">…</span>
-        <button id="notify-log-clear-btn" class="ghost small" type="button" title="Empty this list. Nothing about future sends changes.">Clear</button>
-      </div>
-    </div>
-    <div class="card-body" id="notify-log-body">
-      <div class="empty">Loading…</div>
-    </div>
-  </div>
-
-  <div class="card">
-    <div class="card-header">
-      <h2>Recent detections</h2>
-      <div class="restart-status-wrap">
-        <span class="badge" id="ld-detections-count">…</span>
-        <button id="ld-detections-clear-btn" class="ghost small" type="button" title="Remove finished detections from this list. Live and very recent ones are kept because they still stop repeat announcements.">Clear</button>
-      </div>
-    </div>
-    <div class="card-body" id="ld-detections-body">
-      <div class="empty">Loading…</div>
-    </div>
-  </div>
-
-  <div class="card">
-    <div class="card-header">
-      <h2>Live detection legs</h2>
-      <span class="badge" id="ld-watch-badge">…</span>
-    </div>
-    <div class="card-body" id="ld-legs-body">
-      <div class="empty">Loading…</div>
-    </div>
-    <!-- Manual YouTube controls, for a stream that is live but was not
-         detected. Shown only when detection is on and this channel is watched
-         on YouTube (info.liveDetectYouTube). Static markup rather than part of
-         the legs render, so the periodic re-render never wipes what is being
-         typed or the last result. -->
-    <div id="ld-manual" style="display:none">
-      <form class="add-row wrap" id="ld-check-form">
-        <input type="text" id="ld-check-input" placeholder="YouTube URL or video id" autocomplete="off" spellcheck="false" />
-        <button type="submit" class="primary" id="ld-check-btn" title="Look this video up now and have detection watch it. Clears anything that was hiding it from discovery.">Check video</button>
-        <button type="button" id="ld-discover-btn" title="Read every YouTube channel's playlists now instead of at the next scheduled pass.">Run discovery now</button>
+      <form id="add-form" class="inline-form">
+        <label class="field"><span>Stream URL</span><input type="url" id="add-url" placeholder="https://www.youtube.com/watch?v=…" autocomplete="off" required /></label>
+        <button type="submit" class="primary">Add to queue</button>
       </form>
-      <div class="ld-manual-result" id="ld-manual-result"></div>
+      <div id="queue-body" style="margin-top: 14px"></div>
+    </section>
+
+    <section id="workers" class="aside">
+      <div class="section-head"><h2 tabindex="-1">Workers</h2></div>
+      <div id="workers-body"></div>
+      <p class="small" style="margin-top: 12px"><a href="#help/worker">How a worker is chosen</a></p>
+    </section>
+
+    <section id="past">
+      <div class="section-head"><h2 tabindex="-1">Past streams</h2></div>
+      <div id="past-body"></div>
+    </section>
+  </div>
+
+  <!-- The operator's side of the notifications people create on the
+       live-transcript site: who owns which event, what was sent, what was
+       detected. Events are edited by their owners; here they can only be
+       deleted. -->
+  <div id="view-notifications" class="columns" hidden>
+    <div class="aside stack">
+      <section>
+        <div class="section-head"><h2 tabindex="-1">Live detection</h2></div>
+        <div id="detection-body" class="lines"></div>
+        <details id="sources" class="disclosure" hidden>
+          <summary id="sources-title"></summary>
+          <div id="sources-body"></div>
+        </details>
+      </section>
+
+      <!-- Static, and only shown or hidden: rendering it again would wipe what
+           is being typed and the last answer. -->
+      <section id="check" hidden>
+        <div class="section-head"><h2 tabindex="-1">Check a YouTube video</h2></div>
+        <p class="section-note">For a stream that is live but was not detected. Add it to the queue first. <a href="#help/missed">All steps</a></p>
+        <form id="check-form" class="inline-form">
+          <label class="field"><span>URL or video ID</span><input type="text" id="check-url" autocomplete="off" spellcheck="false" required /></label>
+          <button type="submit" class="primary" id="check-btn">Check video</button>
+          <button type="button" id="discover-btn" data-action="discover">Run discovery now</button>
+        </form>
+        <div id="check-result" role="status"></div>
+      </section>
+    </div>
+
+    <div class="main-column stack">
+      <section>
+        <div class="section-head"><h2 tabindex="-1">Notification events</h2></div>
+        <div id="events-body"></div>
+      </section>
+      <section>
+        <div class="section-head">
+          <h2 tabindex="-1">Recent deliveries</h2>
+          <button type="button" id="clear-log" class="quiet" data-action="clear-log" hidden>Clear</button>
+        </div>
+        <div id="log-body"></div>
+      </section>
+      <section>
+        <div class="section-head">
+          <h2 tabindex="-1">Recent detections</h2>
+          <button type="button" id="clear-detections" class="quiet" data-action="clear-detections" hidden>Clear</button>
+        </div>
+        <div id="detections-body"></div>
+      </section>
     </div>
   </div>
 
-
-  </div><!-- /#tab-notify -->
-
-  <!-- Membership keys. The tab button (and this panel) are only shown when the
-       channel has membersName configured and the archive server is reachable
-       (info.membershipEnabled). -->
-  <div id="tab-membership" class="tab-panel">
-  <div class="card" id="membership-card">
-    <div class="card-header">
-      <h2>Membership keys</h2>
-      <span class="badge" id="membership-count">0 keys</span>
+  <section id="view-membership" hidden>
+    <div class="section-head"><h2 tabindex="-1">Membership keys</h2></div>
+    <p class="section-note">Whoever has one of these keys can open this channel's members-only content. A channel has at most two: a new key replaces the oldest.</p>
+    <div id="membership-body"></div>
+    <div class="buttons">
+      <button type="button" class="primary" data-action="generate-key">Generate key</button>
+      <button type="button" id="delete-keys" class="danger" data-action="delete-keys" hidden>Delete all keys</button>
     </div>
-    <div class="card-body" id="membership-body">
-      <div class="empty">Loading…</div>
-    </div>
-    <div class="control-body">
-      <div class="restart-info">
-        Membership keys gate access to this channel's protected content on the
-        archive server. The archive keeps at most <strong>2 keys</strong> per
-        channel - generating a new one prunes the oldest. Deleting removes
-        <strong>all</strong> keys at once (there is no per-key delete).
+  </section>
+
+  <div id="view-help" class="help" hidden>
+    <details id="help-start">
+      <summary>Start a stream by hand</summary>
+      <div class="body">
+        <p>Paste its URL under <strong>Queue</strong>. The worker opens it within seconds, or when it is done with the stream it is on. If every worker is offline, it waits.</p>
+        <p>A stream stays in the queue while it is captured, and leaves by itself once it has ended. Adding one that is already there changes nothing.</p>
       </div>
-      <button id="generate-key-btn" class="primary">Generate new key</button>
-      <button id="delete-keys-btn" class="danger-solid">Delete all keys</button>
-    </div>
-  </div>
-  </div><!-- /#tab-membership -->
+    </details>
 
-  <!-- Guide. Static help content - no data fetched, always available. -->
-  <div id="tab-guide" class="tab-panel">
-
-  <div class="card">
-    <div class="card-header"><h2>What each part of this page shows</h2></div>
-    <div class="guide-body">
-      <dl class="guide-dl">
-        <dt>Worker</dt>
-        <dd>The transcription worker assigned to this channel. <strong>Online</strong> means it has reported its status within the last 5 minutes; the line below shows its version and when it last checked in. <strong>Offline</strong> usually means the worker process is down or can't reach the server.</dd>
-        <dt>Discord bot</dt>
-        <dd>The server-side bot that watches Discord for stream announcements and queues them automatically. <strong>Online</strong> (green) means its connection to Discord is healthy and this channel's announcements will be picked up. <strong>Reconnecting</strong> (amber) means Discord has gone quiet and the server is re-establishing the connection. <strong>Offline</strong> (red) means the connection is down - the reason is shown below the status, and announcements are missed until it recovers, so queue URLs by hand in the meantime. <strong>Off</strong> (gray) means no bot is configured on this server at all. An amber dot next to <strong>Online</strong> flags a configuration problem (for example, this channel has no announcement name mapped) even though the bot itself is healthy.</dd>
-        <dt>Connected clients</dt>
-        <dd>How many viewers currently hold a live WebSocket connection to this channel's transcript page. Clients connecting or disconnecting don't trigger an instant update - this count refreshes about once a minute.</dd>
-        <dt>Server</dt>
-        <dd>The version and build time of the transcript server itself (this backend, not the worker).</dd>
-        <dt>Streams</dt>
-        <dd>Every stream stored for this channel. <span class="pill live">Live</span> means the worker is transcribing it right now; <span class="pill past">Past</span> means it has ended. Each row shows the title, the stream ID, when it started, and what kind of media was captured. <strong>Edit</strong> corrects any of those details - see the “Edit a stream's details” card below.</dd>
-        <dt>Incoming queue</dt>
-        <dd>Stream URLs waiting for the worker. The worker takes a URL out of the queue when it picks it up; <strong>Remove</strong> takes one out by hand before that happens. The form at the bottom queues a new URL.</dd>
-        <dt>Worker controls</dt>
-        <dd>The Restart and Stop signals for the worker, plus a badge showing whether a restart is pending. See the “Restart vs. Stop” card below for what each one does.</dd>
-        <dt>Notifications (tab)</dt>
-        <dd>The operator's view of the audience-facing side of live detection: every <strong>notification event</strong> people have created for this channel on the live-transcript site (owner, triggers, delivery counts, webhooks masked), the delivery log, what was detected, and how detection itself is doing. Events are created and edited on the site under each person's own account, not here; this tab can only delete one. See the “Notifications” card below.</dd>
-        <dt>Membership keys (tab)</dt>
-        <dd>Only shown when this channel has membership configured and the archive server is reachable. Manages the keys that gate members-only content - see the “Membership keys” card below.</dd>
-      </dl>
-      <p class="guide-note">Queue, stream, and restart changes show up within a second or two - no need to reload. The connected-client count, the worker's last-seen time, and the Discord bot status are the exception: they refresh about once a minute, plus whenever you perform an action or return to this tab.</p>
-    </div>
-  </div>
-
-  <div class="card">
-    <div class="card-header"><h2>Start a stream (queue it)</h2></div>
-    <div class="guide-body">
-      <ol>
-        <li>Paste the full stream URL (e.g. <code>https://twitch.tv/…</code> or <code>https://www.youtube.com/…</code>) into the input at the bottom of the <strong>Incoming queue</strong> card and click <strong>Add</strong>.</li>
-        <li>The worker is notified within seconds. As soon as it isn't busy with another stream, it takes the URL from the queue and starts capturing.</li>
-        <li>The stream then appears in <strong>Streams</strong> with a <span class="pill live">Live</span> pill once transcription begins.</li>
-      </ol>
-      <p class="guide-note">Adding a URL that's already queued just re-queues it - no duplicates. If the worker is offline, the URL simply waits in the queue until the worker comes back.</p>
-    </div>
-  </div>
-
-  <div class="card">
-    <div class="card-header"><h2>Delete a stream</h2></div>
-    <div class="guide-body">
-      <p><strong>Past (inactive) stream:</strong></p>
-      <ol>
-        <li>Click <strong>Delete</strong> on its row in the Streams card.</li>
-        <li>In the confirmation, choose whether to also delete its media files (kept by default - see the next card).</li>
-        <li>Confirm. The stream and its transcript are removed from the server, and connected viewers drop it immediately.</li>
-      </ol>
-      <p><strong>Live (active) stream:</strong> the Delete button is disabled while a stream is live - the worker would just re-create it on its next push. Instead:</p>
-      <ol>
-        <li>Click <strong>Stop current stream</strong> under Worker controls and confirm.</li>
-        <li>Wait for the stream's pill to flip from Live to <span class="pill past">Past</span> - typically a few seconds; the page updates on its own.</li>
-        <li>Delete it like any past stream.</li>
-      </ol>
-    </div>
-  </div>
-
-  <div class="card">
-    <div class="card-header"><h2>Delete media from a stream</h2></div>
-    <div class="guide-body">
-      <p>Media (the audio, video, clip, and frame files in storage) is deleted together with its stream - there is no separate media-only delete.</p>
-      <ol>
-        <li>Click <strong>Delete</strong> on the stream's row.</li>
-        <li>Tick <strong>“Also delete media files from storage”</strong> in the confirmation dialog.</li>
-        <li>Confirm - the stream's entire storage folder is permanently removed.</li>
-      </ol>
-      <p class="guide-note">Left unticked (the default), only the stream record and transcript are deleted; every media file stays in storage.</p>
-    </div>
-  </div>
-
-  <div class="card">
-    <div class="card-header"><h2>Edit a stream's details</h2></div>
-    <div class="guide-body">
-      <p><strong>Edit</strong> on a stream's row corrects what the server recorded about it. Details come through wrong often enough to need it - a bad title or start time from the platform, a worker that fell back to its own clock, or a stream left marked live because its worker died before saying so.</p>
-      <dl class="guide-dl">
-        <dt>Title</dt>
-        <dd>What viewers see, and what appears in stream notifications. Leave it empty to show “(untitled)”.</dd>
-        <dt>Start time</dt>
-        <dd>Everything a viewer sees is timed against this. Enter it in <strong>your own local time</strong> - the server is told the exact moment, so admins in other time zones make the same correction.</dd>
-        <dt>Media type</dt>
-        <dd><strong>video</strong> allows mp4 clips, <strong>audio</strong> is audio-only, and <strong>none</strong> means no media was captured. Setting this wrong is what makes clipping refuse a stream that does have video.</dd>
-      </dl>
-      <p>Any stream can be edited at any time, live or ended. Only the fields you actually change are sent, and the moment you save, every connected viewer is told to update - no reload, no waiting for a reconnect. The change is logged to the admin audit webhook with the old and new value of each field.</p>
-      <p class="guide-note">Three things are deliberately not editable here. The <strong>stream ID</strong> is what the stream's media and transcript are filed under; its <strong>position in this list</strong> comes from when it was first activated; and whether it is <span class="pill live">Live</span> belongs to the worker - use <strong>Stop current stream</strong> under Worker controls to end a capture. Editing a live stream is allowed, but the worker may overwrite what you set the next time it resyncs, so it's worth redoing once the stream has ended.</p>
-    </div>
-  </div>
-
-  <div class="card">
-    <div class="card-header"><h2>Worker controls: Restart vs. Stop</h2></div>
-    <div class="guide-body">
-      <dl class="guide-dl">
-        <dt>Restart worker</dt>
-        <dd>Sets a flag the worker reads on its next poll, making it drop whatever it's doing and recycle. The incoming queue is untouched, so anything queued gets picked right back up. Use this to un-stick a misbehaving worker.</dd>
-        <dt>Stop current stream</dt>
-        <dd>Clears <em>every</em> URL from the incoming queue <em>and</em> sets the restart flag. The worker drops the current stream and then sits idle, since nothing is left to pick up. Use this to end a capture on purpose - and as step one of deleting a live stream.</dd>
-        <dt>Restart pending / Cancel</dt>
-        <dd>While a restart is waiting for the worker, the card header shows <span class="pill warning">Restart pending</span> with a Cancel button. Cancel withdraws the request if the worker hasn't acted on it yet; the badge clears on its own once the worker restarts.</dd>
-      </dl>
-    </div>
-  </div>
-
-  <div class="card">
-    <div class="card-header"><h2>Notifications</h2></div>
-    <div class="guide-body">
-      <p>The server watches this channel's YouTube and Twitch accounts itself (no Discord bot needed) and, when it sees something new, runs every <strong>notification event</strong> anyone has created for it. Events are made and edited on the live-transcript site, under each person's own account - the site's Notifications page has the editor, the preview and the test send. Each event is a rule: <em>when any of these triggers fires, post this message and embed to these webhooks</em>, and its webhooks are visible to nobody but the account that owns it.</p>
-      <dl class="guide-dl">
-        <dt>What this tab shows</dt>
-        <dd>Every event on this channel, whoever owns it: the owner's username, its triggers, the minimum gap between its pings, how often it has posted and its last error. Each webhook appears only by its name and a masked form of its URL - this page never receives the URLs themselves.</dd>
-        <dt>Delete</dt>
-        <dd>Removes any event, which is how a rule that is misbehaving is taken out of service, and the only way to remove one left over from before accounts existed (shown with the owner <em>legacy admin</em>). The owner's account is untouched. Everything else about an event is edited by its owner on the site.</dd>
-        <dt>Recent deliveries</dt>
-        <dd>Every decision the server made, across every account: <span class="status-pill st-sent">Sent</span>, <span class="status-pill st-partial">Partial</span> (some webhooks failed - the detail says which and why), <span class="status-pill st-failed">Failed</span>, <span class="status-pill st-suppressed">Suppressed</span> by an event's minimum gap, or a <span class="status-pill st-test">Test</span> an account sent. A webhook that was deleted in Discord shows up here as a failure with “webhook no longer exists”.</dd>
-        <dt>Recent detections</dt>
-        <dd>What live detection saw on this channel: streams going live (with which mechanism won and how long after the platform's own start time), streams being scheduled, videos and shorts being published. <strong>Clear</strong> removes finished entries; anything still guarding against a repeat announcement is kept.</dd>
-        <dt>Live detection cards</dt>
-        <dd><strong>Live detection</strong> summarises the health of the detection legs (Twitch EventSub and polling, YouTube WebSub, state polling and discovery); the legs card lists each one. <strong>Worker queue</strong> says whether a detected stream is queued for the worker automatically (<code>liveDetect.queueIncoming</code> in the server config) or only announced. <strong>Operator feed</strong> is the server's own copy of every detection, posted in the default look with no pings to <code>discord.detectWebhookUrl</code> - the same feed that carries detection problems, kept separate from the audience webhooks on purpose.</dd>
-        <dt>Check video</dt>
-        <dd>Under the legs card, shown when this channel is watched on YouTube. Paste a YouTube link (<code>watch?v=</code>, <code>youtu.be/</code>, <code>/live/</code>, <code>/shorts/</code>) or a bare video id. The server looks the video up, makes sure it belongs to this channel, clears anything that was hiding it from discovery, and has detection poll it straight away - a live stream is then recorded and announced within seconds, the normal way. The answer says the video's state, whether it is members-only (or <em>members-only not checked</em> when the channel's members-only playlist could not be read, in which case it is treated as public), and <em>was hidden from discovery</em> when detection had wrongly written off a video that has not ended. It costs at most three YouTube quota units; each channel may run 20 checks a day.</dd>
-        <dt>Run discovery now</dt>
-        <dd>Reads every YouTube channel's playlists immediately instead of at the next scheduled pass (every two minutes by default), and lists what it found on this channel. Up to two quota units per channel; once a minute at most, and six times a day per channel.</dd>
-        <dt>Accounts</dt>
-        <dd>Anyone can create an account on the site to run their own events. Sign-ups can be closed with <code>accounts.disableRegistration</code> in the server config; existing accounts keep working. What accounts do with their own events (create, edit, pause, delete, test send) goes to the server log with the webhooks masked, not to the admin audit webhook, which is reserved for operator actions.</dd>
-      </dl>
-    </div>
-  </div>
-
-  <div class="card">
-    <div class="card-header"><h2>A stream is live but was not detected</h2></div>
-    <div class="guide-body">
-      <ol>
-        <li><strong>Start the transcript first.</strong> Queue the stream from the <strong>Incoming queue</strong> card on the Worker &amp; streams tab, as <code>https://www.youtube.com/watch?v=&lt;id&gt;</code>. The worker picks it up within seconds; every minute spent on the steps below is otherwise lost from the transcript. That form is the one detection queues itself, so if detection gets there while your entry is still waiting, the two are one entry.</li>
-        <li><strong>Let detection catch up.</strong> Paste the same URL into <strong>Check video</strong> under the legs card on the Notifications tab. Detection records the stream and runs the announcements within seconds - late, so the operator feed flags it if it started more than ten minutes ago.</li>
-        <li><strong>Find out why</strong> before it happens again. Search the server log for the video id and the channel name: discovery lines name the videos they found, drop lines name each video with a reason (<code>aged-upcoming</code>, <code>aged-unknown</code>, <code>unreturned</code>; ended videos are only counted, never named), and the check itself logs whether the video <em>was hidden from discovery</em>.</li>
-        <li><strong>Do not restart the server to fix it.</strong> A restart throws away the in-memory state that explains the miss, resets the quota counters, and disconnects every viewer. The two steps above do everything a restart would have.</li>
-      </ol>
-    </div>
-  </div>
-
-  <div class="card">
-    <div class="card-header"><h2>Membership keys</h2></div>
-    <div class="guide-body">
-      <p>The <strong>Membership keys</strong> tab appears only when this channel has membership configured and the archive server is reachable. Keys gate access to this channel's members-only content on the archive server.</p>
-      <dl class="guide-dl">
-        <dt>Generate new key</dt>
-        <dd>Creates a key on the archive server and copies it to your clipboard. The archive keeps at most <strong>2 keys</strong> per channel, so generating a third silently removes the oldest. To rotate: generate a new key, hand it out, and let the old one get pruned by the rotation after that.</dd>
-        <dt>Copy</dt>
-        <dd>Copies that row's key to the clipboard. Each row also shows when the key expires.</dd>
-        <dt>Delete all keys</dt>
-        <dd>Removes every key for the channel at once - there is no per-key delete. Anyone using one of the keys loses access immediately.</dd>
-      </dl>
-    </div>
-  </div>
-
-  <div class="card">
-    <div class="card-header"><h2>Login &amp; the admin key</h2></div>
-    <div class="guide-body">
-      <p>Everything on this page is protected by this channel's admin key, sent along with every request. The pill in the top-right corner shows whether your key is currently accepted.</p>
-      <p class="guide-note">“Save key in this browser” keeps the key in this browser's local storage so you skip the login next time on this device - leave it unchecked on shared computers. <strong>Logout</strong> forgets the saved key and returns to the login prompt.</p>
-    </div>
-  </div>
-
-  </div><!-- /#tab-guide -->
-</div>
-
-<!-- Auth modal -->
-<div class="modal-backdrop" id="auth-modal">
-  <div class="modal">
-    <h3>Login</h3>
-    <p>Enter the admin key for this channel.</p>
-    <form id="auth-form">
-      <input type="password" id="auth-input" placeholder="Admin key" autocomplete="off" required autofocus />
-      <label class="modal-checkbox show" id="auth-save-row">
-        <input type="checkbox" id="auth-save-checkbox" checked />
-        <span class="check-text">
-          <strong>Save key in this browser</strong>
-          <span class="hint">Skip the login next time you visit this page on this device. Uncheck on a shared computer.</span>
-        </span>
-      </label>
-      <div class="actions">
-        <button type="submit" class="primary">Login</button>
+    <details id="help-restart">
+      <summary>Restart the worker or stop the stream</summary>
+      <div class="body">
+        <dl>
+          <dt>Restart worker</dt>
+          <dd>For a worker that is stuck. It drops what it is doing and opens the stream again.
+            <ul>
+              <li>If the transcript has started, the same worker continues it. A restart never moves it to another worker. If the worker is offline, it restarts when it is back.</li>
+              <li>If the transcript has not started, every worker that is online gets a new turn, the preferred one first, including those that report a problem. If they all fail again, you get another alert.</li>
+            </ul>
+          </dd>
+          <dt>Stop stream</dt>
+          <dd>Ends the capture and empties the queue. The worker then waits for the next stream.</dd>
+        </dl>
       </div>
-    </form>
-  </div>
-</div>
+    </details>
 
-<!-- Edit stream modal. Its own modal rather than the shared confirm one
-     because it edits values instead of asking a yes/no. -->
-<div class="modal-backdrop" id="edit-stream-modal">
-  <div class="modal">
-    <h3>Edit stream</h3>
-    <p id="edit-stream-message">Correct this stream's details.</p>
-    <form id="edit-stream-form">
-      <label class="field-label" for="edit-stream-title">Title</label>
-      <input type="text" id="edit-stream-title" maxlength="300" placeholder="(untitled)" />
-
-      <label class="field-label" for="edit-stream-starttime">Start time (your local time)</label>
-      <input type="datetime-local" id="edit-stream-starttime" step="1" required />
-
-      <label class="field-label" for="edit-stream-mediatype">Media type</label>
-      <select id="edit-stream-mediatype">
-        <option value="audio">audio</option>
-        <option value="video">video</option>
-        <option value="none">none</option>
-      </select>
-
-      <div class="field-hint" id="edit-stream-warning"></div>
-      <div class="actions">
-        <button type="button" id="edit-stream-cancel">Cancel</button>
-        <button type="submit" class="primary">Save changes</button>
+    <details id="help-delete">
+      <summary>Delete a stream or its media</summary>
+      <div class="body">
+        <p>Use <strong>Delete</strong> under <strong>Past streams</strong>. The stream and its transcript are removed, also for anyone who has it open. A live stream has to be stopped first.</p>
+        <p>Audio, video, clips and frames are kept unless you tick the box when it asks. Media cannot be deleted without its stream.</p>
       </div>
-    </form>
+    </details>
+
+    <details id="help-edit">
+      <summary>Correct a stream's title, start time or media type</summary>
+      <div class="body">
+        <p>Use <strong>Edit</strong>. Viewers see the change at once.</p>
+        <dl>
+          <dt>Start time</dt>
+          <dd>Every time in the transcript is counted from it. Enter it in your own time zone.</dd>
+          <dt>Media type</dt>
+          <dd>With <em>video</em>, viewers can make mp4 clips; with <em>audio</em>, only audio clips. If clipping is refused for a stream that has video, this is set wrong.</dd>
+        </dl>
+        <p>While a stream is live, its worker may overwrite your change. Check it again once the stream has ended.</p>
+      </div>
+    </details>
+
+    <details id="help-worker">
+      <summary>Which worker gets a stream</summary>
+      <div class="body">
+        <p>The preferred worker, unless it is offline, paused or reports a problem. Then another one gets it, until the preferred worker is well again.</p>
+        <dl>
+          <dt>When a stream goes live</dt>
+          <dd>The worker has a few minutes to produce the first line. If it can't, the next worker gets a turn.</dd>
+          <dt>When no worker can start it</dt>
+          <dd>The stream is marked as offline and an alert is sent to Discord. It starts once a worker recovers or comes online, or when you use <strong>Restart worker</strong>. If the only thing wrong is a worker's transcription service, that worker gets one more turn first.</dd>
+          <dt>After the first line</dt>
+          <dd>The stream stays with that worker until it ends, even if the worker goes offline. Another worker would have to start the transcript from the beginning.</dd>
+          <dt>Make preferred</dt>
+          <dd>Use it before you take a worker down. It applies at once if nothing is being captured, otherwise from the next stream. It overrides <code>preferredWorker</code> in the server config until you change it back.</dd>
+        </dl>
+        <p>To take a worker off every channel, pause it on the site admin page.</p>
+      </div>
+    </details>
+
+    <details id="help-missed">
+      <summary>A stream is live but was not detected</summary>
+      <div class="body">
+        <ol>
+          <li><strong>Start the transcript.</strong> Add the stream to the queue, as <code>https://www.youtube.com/watch?v=…</code>. Whatever is said before that is missing from the transcript.</li>
+          <li><strong>Send the notifications.</strong> Paste the same URL under <strong>Check a YouTube video</strong> on the Notifications page. Detection then records the stream and sends its notifications within seconds.</li>
+          <li><strong>Find out why.</strong> Search the server log for the video ID and the channel's name. A video that detection gave up on is logged with a reason: <code>aged-upcoming</code>, <code>aged-unknown</code> or <code>unreturned</code>.</li>
+        </ol>
+        <p>Don't restart the server for this. It would disconnect every viewer and lose what explains the miss.</p>
+        <p><strong>Check video</strong> can be used 20 times a day per channel. <strong>Run discovery now</strong> looks for new videos on every YouTube channel instead of waiting for the next look, which is every two minutes by default. It can be used once a minute, and 6 times a day per channel.</p>
+      </div>
+    </details>
+
+    <details id="help-events">
+      <summary>Notification events</summary>
+      <div class="body">
+        <p>An event posts to someone's Discord webhooks when this channel goes live, schedules a stream, or publishes a video or short. People create and edit their events on the live-transcript site, with their own account. You can delete one that misbehaves; its owner's account is not affected.</p>
+        <p>Webhook addresses are shortened here because anyone who has one can post to it. The owner <em>legacy admin</em> means the event is from before accounts existed, and can only be deleted.</p>
+        <p><em>Suppressed</em> means an event had already posted within its minimum gap. A webhook that was deleted in Discord shows up as failed, with “webhook no longer exists”.</p>
+        <p>To stop new accounts from being created, close registration on the site admin page.</p>
+      </div>
+    </details>
   </div>
+
+  <footer id="footer" class="page-footer muted small"></footer>
+  </main>
 </div>
 
-<!-- Confirm modal -->
-<div class="modal-backdrop" id="confirm-modal">
-  <div class="modal">
-    <h3 id="confirm-title">Are you sure?</h3>
-    <p id="confirm-message">This action cannot be undone.</p>
-    <label class="modal-checkbox" id="confirm-checkbox-row">
-      <input type="checkbox" id="confirm-checkbox" />
-      <span class="check-text">
-        <strong id="confirm-checkbox-label"></strong>
-        <span class="hint" id="confirm-checkbox-hint"></span>
-      </span>
-    </label>
-    <div class="actions">
-      <button id="confirm-cancel" type="button">Cancel</button>
-      <button id="confirm-ok" type="button" class="danger-solid">Confirm</button>
+<dialog id="edit" aria-labelledby="edit-title">
+  <form id="edit-form">
+    <h2 id="edit-title">Edit stream</h2>
+    <label class="field"><span>Title</span><input type="text" id="edit-name" maxlength="300" placeholder="(untitled)" /></label>
+    <label class="field"><span>Start time, in your time zone</span><input type="datetime-local" id="edit-start" step="1" required /></label>
+    <label class="field"><span>Media type</span>
+      <select id="edit-media">
+        <option value="audio">Audio</option>
+        <option value="video">Video</option>
+        <option value="none">None</option>
+      </select></label>
+    <p class="small warn" id="edit-note" style="margin-top: 12px"></p>
+    <p class="form-error" id="edit-error" role="alert" hidden></p>
+    <div class="buttons">
+      <button type="button" id="edit-cancel">Cancel</button>
+      <button type="submit" class="primary">Save</button>
     </div>
-  </div>
-</div>
+  </form>
+</dialog>
 
 <div class="toasts" id="toasts"></div>
 
+<script>/* shared:js */</script>
 <script>
 (() => {
-  // Compute paths from window.location so that we work correctly when the
-  // server is mounted under a sub-path by a reverse proxy
-  // (e.g. https://host/server/{channel}/ui). Strip the trailing /ui from the
-  // pathname to get the per-channel base, then derive the channel name from
-  // its last segment. All API calls hit `${apiBase}/admin/...`.
-  const apiBase = window.location.pathname.replace(/\/ui\/?$/, '');
-  const channel = decodeURIComponent(apiBase.split('/').pop() || '');
-  const storageKey = `lt-admin-key:${channel}`;
-  // Fallback refresh cadence. Instant updates come from the /admin/poll long
-  // poll below; this interval only covers what the poll deliberately ignores
-  // (worker last-seen heartbeats, connected-client counts).
-  const REFRESH_MS = 60000;
+  const { $, esc, plural, absolute, shortURL, link, duration, time, elapsed, countdown, setHTML, list, actions, run, toast, confirm, sources, triggers, webhook } = ui;
 
-  // ---------- DOM ----------
-  const $ = (id) => document.getElementById(id);
-  const channelNameEl = $('channel-name');
-  const authStatusEl = $('auth-status');
-  const logoutBtn = $('logout-btn');
-  const workerStatusEl = $('worker-status');
-  const workerMetaEl = $('worker-meta');
-  const discordStatusEl = $('discord-status');
-  const discordMetaEl = $('discord-meta');
-  const clientCountEl = $('client-count');
-  const serverVersionEl = $('server-version');
-  const serverBuildEl = $('server-build');
-  const streamsCountEl = $('streams-count');
-  const streamsBodyEl = $('streams-body');
-  const incomingCountEl = $('incoming-count');
-  const incomingBodyEl = $('incoming-body');
-  const restartStatusEl = $('restart-status');
-  const restartBtn = $('restart-btn');
-  const cancelRestartBtn = $('cancel-restart-btn');
-  const stopBtn = $('stop-btn');
-  const workerTabBtn = $('tab-worker-btn');
-  const membershipTabBtn = $('tab-membership-btn');
-  const guideTabBtn = $('tab-guide-btn');
-  const workerPanel = $('tab-worker');
-  const membershipPanel = $('tab-membership');
-  const guidePanel = $('tab-guide');
-  const membershipCountEl = $('membership-count');
-  const membershipBodyEl = $('membership-body');
-  const generateKeyBtn = $('generate-key-btn');
-  const deleteKeysBtn = $('delete-keys-btn');
-  const addIncomingForm = $('add-incoming-form');
-  const addIncomingInput = $('add-incoming-input');
-  const authModal = $('auth-modal');
-  const authForm = $('auth-form');
-  const authInput = $('auth-input');
-  const authSaveCheckbox = $('auth-save-checkbox');
-  const editStreamModal = $('edit-stream-modal');
-  const editStreamForm = $('edit-stream-form');
-  const editStreamMessageEl = $('edit-stream-message');
-  const editStreamTitleInput = $('edit-stream-title');
-  const editStreamStartInput = $('edit-stream-starttime');
-  const editStreamMediaSelect = $('edit-stream-mediatype');
-  const editStreamWarnEl = $('edit-stream-warning');
-  const editStreamCancelBtn = $('edit-stream-cancel');
-  const confirmModal = $('confirm-modal');
-  const confirmTitleEl = $('confirm-title');
-  const confirmMessageEl = $('confirm-message');
-  const confirmOkBtn = $('confirm-ok');
-  const confirmCancelBtn = $('confirm-cancel');
-  const confirmCheckboxRow = $('confirm-checkbox-row');
-  const confirmCheckboxEl = $('confirm-checkbox');
-  const confirmCheckboxLabel = $('confirm-checkbox-label');
-  const confirmCheckboxHint = $('confirm-checkbox-hint');
-  const toastsEl = $('toasts');
+  // The page is served at …/{channel}/ui, possibly below a reverse proxy's own
+  // path, so everything is relative to where it was opened.
+  const base = location.pathname.replace(/\/ui\/?$/, '');
+  const channel = decodeURIComponent(base.split('/').pop() || '');
+  document.title = `${channel} admin`;
+  for (const el of document.querySelectorAll('.channel-name')) el.textContent = channel;
 
-  // Notifications tab
-  const notifyTabBtn = $('tab-notify-btn');
-  const notifyPanel = $('tab-notify');
-  const notifyCountEl = $('notify-count');
-  const notifyEventsBody = $('notify-events-body');
-  const notifyLogCountEl = $('notify-log-count');
-  const notifyLogBody = $('notify-log-body');
-  const notifyLogClearBtn = $('notify-log-clear-btn');
-  const ldDetectionsClearBtn = $('ld-detections-clear-btn');
-  const notifyStatCountEl = $('notify-stat-count');
-  const notifyStatMetaEl = $('notify-stat-meta');
-  const notifyOperatorEl = $('notify-operator');
-  const notifyOperatorMetaEl = $('notify-operator-meta');
-  const ldStatusEl = $('ld-status');
-  const ldMetaEl = $('ld-meta');
-  const ldModeEl = $('ld-mode');
-  const ldModeMetaEl = $('ld-mode-meta');
-  const ldLegsBody = $('ld-legs-body');
-  const ldWatchBadge = $('ld-watch-badge');
-  const ldDetectionsCount = $('ld-detections-count');
-  const ldDetectionsBody = $('ld-detections-body');
-  const ldManual = $('ld-manual');
-  const ldCheckForm = $('ld-check-form');
-  const ldCheckInput = $('ld-check-input');
-  const ldCheckBtn = $('ld-check-btn');
-  const ldDiscoverBtn = $('ld-discover-btn');
-  const ldManualResult = $('ld-manual-result');
+  let info = null; // GET /admin/info
+  let notifications = null; // GET /admin/notifications, once the view was opened
+  let stopping = false; // the pending restart comes from stopping the stream here
 
-  channelNameEl.textContent = channel;
-  document.title = `${channel} · admin`;
+  const session = ui.session({
+    storageKey: `lt-admin-key:${channel}`, // sends X-Admin-Key
+    base: `${base}/admin`,
+    load: async (api) => {
+      info = await api('GET', '/info');
+      renderStreams();
+      renderFooter();
+      document.querySelector('nav.views a[href="#membership"]').hidden = !info.membershipEnabled;
+      views.show();
+      if (notifications) await loadNotifications(); else renderDetection();
+    },
+    onLogout: () => { info = null; notifications = null; views.reset(); setHTML($('check-result'), ''); $('check-url').value = ''; $('content').hidden = true; },
+  });
+  const { api, refresh } = session;
+  const views = ui.views(['streams', 'notifications', 'membership', 'help'], (name) => {
+    if (!info) return;
+    if (name === 'notifications') loadNotifications().catch(showLoadError($('events-body')));
+    if (name === 'membership') loadMembership().catch(showLoadError($('membership-body')));
+  });
+  const showLoadError = (el) => (e) => { if (!e.signedOut) setHTML(el, `<p class="empty bad">Could not load this: ${esc(e.message)}</p>`); };
+  actions.rerender = () => { renderStreams(); renderNotifications(); };
 
-  // ---------- Tabs ----------
-  const tabs = {
-    worker: { btn: workerTabBtn, panel: workerPanel },
-    notify: { btn: notifyTabBtn, panel: notifyPanel },
-    membership: { btn: membershipTabBtn, panel: membershipPanel },
-    guide: { btn: guideTabBtn, panel: guidePanel },
+  // ---------- Streams: now ----------
+  // A worker from before workers had names reports as "default".
+  const workerName = (id) => (id === 'default' ? 'Unnamed worker' : id);
+  const named = (id) => `<strong>${esc(workerName(id))}</strong>`;
+  const mediaLabel = (s) => ({ audio: 'audio', video: 'video' }[s.mediaType] || 'no media');
+  const detectionOf = (id) => (info.detections || []).find((d) => d.broadcastId === id);
+
+  const failureText = {
+    offline: 'was offline', no_lines: 'produced no line in time', gave_up: "could not start it",
+    problem: 'reported a problem', paused: 'is paused',
   };
-  function showTab(name) {
-    if (!tabs[name]) name = 'worker';
-    for (const [key, t] of Object.entries(tabs)) {
-      t.btn.classList.toggle('active', key === name);
-      t.panel.classList.toggle('active', key === name);
-    }
-    // The notifications data is fetched on demand rather than with every
-    // /info poll; opening the tab is the moment it is wanted.
-    if (name === 'notify' && getKey()) refreshNotifications();
-  }
-  workerTabBtn.addEventListener('click', () => showTab('worker'));
-  notifyTabBtn.addEventListener('click', () => showTab('notify'));
-  membershipTabBtn.addEventListener('click', () => showTab('membership'));
-  guideTabBtn.addEventListener('click', () => showTab('guide'));
+  const triedList = (v) => `<ul>${v.failed.map((f) => `<li>${named(f.worker)} ${failureText[f.reason] || 'did not start it'}${f.detail ? `: ${esc(f.detail)}` : ''}</li>`).join('')}</ul>`;
 
-  // ---------- Auth ----------
-  // The key is held either in localStorage (persisted across reloads) or in
-  // an in-memory sessionKey variable (cleared on reload). The login modal
-  // checkbox decides which on submit. sessionKey wins if both are set so the
-  // most recent explicit login takes precedence.
-  let sessionKey = '';
-  function getKey() { return sessionKey || localStorage.getItem(storageKey) || ''; }
-  function setKey(k, persist) {
-    if (persist) {
-      sessionKey = '';
-      localStorage.setItem(storageKey, k);
-    } else {
-      sessionKey = k;
-      localStorage.removeItem(storageKey);
-    }
-  }
-  function clearKey() {
-    sessionKey = '';
-    localStorage.removeItem(storageKey);
+  // Why the channel is not on its preferred worker, or '' when it is.
+  function standInReason(v) {
+    if (!v.preferred || v.preferred === v.current) return '';
+    const why = { offline: 'is offline', paused: 'is paused', problem: 'has a problem', missing: "doesn't have this channel in its config" }[v.reason];
+    return why ? ` because ${named(v.preferred)} ${why}` : '';
   }
 
-  function setAuthState(state) {
-    authStatusEl.classList.remove('ok', 'bad');
-    if (state === 'ok') {
-      authStatusEl.textContent = 'authenticated';
-      authStatusEl.classList.add('ok');
-    } else if (state === 'bad') {
-      authStatusEl.textContent = 'invalid key';
-      authStatusEl.classList.add('bad');
-    } else {
-      authStatusEl.textContent = 'unauthenticated';
-    }
-    // Always offer Logout when there's a stored key, even if we haven't
-    // validated it yet - otherwise a 404 (wrong base path, missing channel)
-    // leaves the user with no way to clear a bad saved key from the UI.
-    logoutBtn.style.display = getKey() ? '' : 'none';
+  // The stream this is all about: the one a worker is starting or none could,
+  // or else the one marked as live.
+  function currentStream() {
+    const v = info.workers;
+    const live = info.streams.filter((s) => s.isLive);
+    const id = v.stream || (live[0] && live[0].streamId);
+    if (!id) return null;
+    const row = info.streams.find((s) => s.streamId === id);
+    const found = detectionOf(id);
+    const url = (found && found.url) || info.incomingUrls.find((u) => u.includes(id)) || '';
+    return { id, row, url, title: (row && row.streamTitle) || (found && found.title) || shortURL(url) || id, others: live.filter((s) => s.streamId !== id) };
   }
 
-  function showAuthModal() {
-    authInput.value = '';
-    // Default the save-checkbox back to checked every time we re-prompt so
-    // the choice doesn't silently flip on the user.
-    authSaveCheckbox.checked = true;
-    authModal.classList.add('show');
-    setTimeout(() => authInput.focus(), 50);
-  }
-  function hideAuthModal() { authModal.classList.remove('show'); }
+  function renderNow() {
+    const v = info.workers;
+    const s = currentStream();
+    const worker = v.workers.find((w) => w.id === v.current);
+    let title = 'No stream is live';
+    const text = [];
+    const buttons = [];
+    stopping = stopping && info.restartPending;
 
-  authForm.addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const k = authInput.value.trim();
-    if (!k) return;
-    setKey(k, authSaveCheckbox.checked);
-    // Verify the key against /info BEFORE closing the modal. If the request
-    // fails for any reason (404 on a wrong base path, network down, etc.)
-    // the modal stays open so the user isn't trapped on a blank page.
-    try {
-      const info = await api('GET', '/info');
-      setAuthState('ok');
-      lastInfo = info;
-      render(info);
-      hasLoadedOnce = true;
-      hideAuthModal();
-    } catch (err) {
-      // 403 is already handled inside api() (it re-shows the modal). For any
-      // other error the modal is still up, so we just surface a toast.
-      if (err.message !== 'forbidden' && err.message !== 'not-authenticated') {
-        toast(`Login failed: ${err.message}`, 'error');
-      }
-    }
-  });
-
-  logoutBtn.addEventListener('click', () => {
-    clearKey();
-    setAuthState(null);
-    clearRenderedState();
-    showAuthModal();
-  });
-
-  // Reset every data field back to its initial placeholder so logging out
-  // doesn't leave the previous channel's state visible behind the login modal.
-  function clearRenderedState() {
-    workerStatusEl.innerHTML = '<span class="dot offline"></span>,';
-    workerMetaEl.textContent = '…';
-    discordStatusEl.innerHTML = '<span class="dot"></span>,';
-    discordMetaEl.textContent = '…';
-    clientCountEl.textContent = ',';
-    serverVersionEl.textContent = ',';
-    serverBuildEl.textContent = '…';
-    streamsCountEl.textContent = '0 stored';
-    streamsBodyEl.innerHTML = '<div class="empty">Login to view</div>';
-    incomingCountEl.textContent = '0 queued';
-    incomingBodyEl.innerHTML = '<div class="empty">Login to view</div>';
-    restartStatusEl.textContent = 'no restart pending';
-    cancelRestartBtn.style.display = 'none';
-    membershipTabBtn.style.display = 'none';
-    membershipCountEl.textContent = '0 keys';
-    membershipBodyEl.innerHTML = '<div class="empty">Login to view</div>';
-    membershipLoaded = false;
-    notifyData = null;
-    notifyLoaded = false;
-    notifyEventsBody.innerHTML = '<div class="empty">Login to view</div>';
-    notifyLogBody.innerHTML = '<div class="empty">Login to view</div>';
-    ldDetectionsBody.innerHTML = '<div class="empty">Login to view</div>';
-    ldLegsBody.innerHTML = '<div class="empty">Login to view</div>';
-    ldManual.style.display = 'none';
-    ldManualResult.innerHTML = '';
-    ldCheckInput.value = '';
-    showTab('worker');
-    hasLoadedOnce = false;
-  }
-
-  // ---------- Confirm ----------
-  // Returns a Promise that resolves to { ok: boolean, checked: boolean }.
-  // `checked` is meaningful only when the caller passes a `checkbox` config.
-  let confirmResolver = null;
-  function confirmAction({ title = 'Are you sure?', message = 'This cannot be undone.', okLabel = 'Confirm', danger = true, checkbox = null }) {
-    return new Promise((resolve) => {
-      confirmTitleEl.textContent = title;
-      confirmMessageEl.textContent = message;
-      confirmOkBtn.textContent = okLabel;
-      confirmOkBtn.className = danger ? 'danger-solid' : 'primary';
-      if (checkbox) {
-        confirmCheckboxRow.classList.add('show');
-        confirmCheckboxEl.checked = !!checkbox.defaultChecked;
-        confirmCheckboxLabel.textContent = checkbox.label || '';
-        confirmCheckboxHint.textContent = checkbox.hint || '';
+    if (s) {
+      title = `${v.phase === 'failed' ? '' : '<span class="tag on">Live</span>'}${link(s.url, s.title)}`;
+      const started = s.row ? Number(s.row.startTime) : (detectionOf(s.id) || {}).startedAt;
+      if (v.phase === 'failed') {
+        title = 'No worker could start the live stream';
+        text.push(`<p class="title">${link(s.url, s.title)}</p>`, triedList(v),
+          '<p>It is marked as offline for viewers. It starts by itself once a worker recovers or comes online. If you fixed one, restart to give every worker a new turn.</p>');
+      } else if (v.phase === 'starting') {
+        const left = `<strong>${countdown(v.deadline)}</strong>`;
+        text.push(v.waiting
+          ? `<p>${named(v.current)} can't reach its transcription service, and no other worker can take the stream. If the service is not back in ${left}, the stream is marked as offline.</p>`
+          : `<p>${named(v.current)} is starting it, and has ${left} to produce the first line. ${v.workers.length > 1 ? 'After that another worker gets a turn.' : 'There is no other worker for this channel.'}</p>`);
+        const before = v.failed.filter((f) => !(v.waiting && f.worker === v.current));
+        if (before.length) text.push(`<p>Tried before:</p>${triedList({ failed: before })}`);
       } else {
-        confirmCheckboxRow.classList.remove('show');
-        confirmCheckboxEl.checked = false;
+        const by = (info.streamWorkers || {})[s.id] || v.current;
+        text.push(`<p class="meta">${[started ? `${elapsed(started)} so far` : '', by ? `captured by ${esc(workerName(by))}` : '', s.row ? mediaLabel(s.row) : '', plural(info.connectedClients, 'viewer')].filter(Boolean).join(' · ')}</p>`);
+        if (worker && !worker.online) text.push(`<p class="bad">${esc(workerName(worker.id))} is offline. The stream stays with it and continues when it is back.</p>`);
+        if (v.preferred && v.preferred !== v.current) text.push(`<p>The next stream goes to ${named(v.preferred)} if it can take it.</p>`);
       }
-      confirmModal.classList.add('show');
-      confirmResolver = resolve;
+      for (const o of s.others) text.push(`<p>Also marked as live: ${esc(o.streamTitle || o.streamId)} <button type="button" class="link" data-action="edit" data-id="${esc(o.streamId)}">Edit</button></p>`);
+    } else if (!v.workers.length) {
+      text.push("<p>No worker has reported this channel yet, so nothing can be captured. Add the channel to a worker's config.</p>");
+    } else if (!v.workers.some((w) => w.online)) {
+      text.push('<p class="bad">Every worker for this channel is offline. A stream that goes live now is not captured until one is back.</p>');
+    } else {
+      text.push(`<p>The next stream goes to ${named(v.current)}${standInReason(v)}.</p>`);
+    }
+
+    if (v.workers.length && !info.restartPending) {
+      buttons.push(`<button type="button" ${v.phase === 'failed' ? 'class="primary"' : ''} data-action="restart">Restart worker</button>`);
+    }
+    if (s && !stopping) buttons.push(`<button type="button" class="danger" data-action="stop">${v.phase === 'failed' ? 'Stop trying' : 'Stop stream'}</button>`);
+    if (s && s.row && v.phase !== 'failed') buttons.push(`<button type="button" class="quiet" data-action="edit" data-id="${esc(s.id)}">Edit details</button>`);
+
+    const notices = [];
+    if (stopping) {
+      notices.push(`<p>${worker && !worker.online ? `${esc(workerName(worker.id))} is offline and stops when it is back.` : 'The worker stops within seconds.'}</p>`);
+    } else if (info.restartPending) {
+      notices.push(`<p><span>Restart requested ${time(info.restartRequestedAt)}. ${worker && !worker.online ? `${esc(workerName(worker.id))} is offline and restarts when it is back.` : 'The worker restarts within seconds.'}</span> <button type="button" class="link" data-action="cancel-restart">Cancel restart</button></p>`);
+    }
+    const bot = info.discordBot || {};
+    if (botWanted(bot) && bot.state !== 'ok') {
+      notices.push(`<p class="bad"><span>The Discord bot is ${bot.state === 'stale' ? 'reconnecting' : 'offline'}, so streams announced on Discord are not queued${bot.detail ? ` (${esc(bot.detail)})` : ''}.</span></p>`);
+    }
+    const down = ((info.liveDetect || {}).legs || []).filter((l) => l.state === 'down').length;
+    if (detectionQueues() && down) notices.push(`<p class="bad"><span>Live detection may miss streams: ${plural(down, 'source')} ${down === 1 ? 'is' : 'are'} down. <a href="#notifications">See live detection</a></span></p>`);
+
+    setHTML($('now'), `<h2 tabindex="-1" class="title">${title}</h2>${text.length ? `<div class="lines" style="margin-top: 6px">${text.join('')}</div>` : ''}
+      ${buttons.length ? `<div class="buttons">${buttons.join('')}</div>` : ''}
+      ${notices.length ? `<div class="notices">${notices.join('')}</div>` : ''}`);
+  }
+  const detectionQueues = () => !!(info.liveDetect && info.liveDetect.enabled && !info.liveDetect.shadowMode);
+  const botWanted = (bot) => !!(bot.state && bot.state !== 'off' && bot.channelMapped && bot.listeningChannels);
+
+  actions.restart = async (_, btn) => {
+    const v = info.workers;
+    const messages = {
+      captured: `${workerName(v.current)} drops the stream, opens it again and continues the transcript.`,
+      starting: 'The stream starts over: every worker that is online gets a new turn, the preferred one first.',
+      failed: 'Every worker that is online gets a new turn, the preferred one first.',
+      idle: 'The worker drops what it is doing and looks at the queue again.',
+    };
+    const { ok } = await confirm({ title: 'Restart the worker?', message: `${messages[v.phase] || messages.idle} The queue is not changed.`, okLabel: 'Restart worker', danger: false });
+    if (ok) await run(btn, async () => { await api('POST', '/restart'); toast('Restart requested'); await refresh(); });
+  };
+  actions['cancel-restart'] = (_, btn) => run(btn, async () => { await api('DELETE', '/restart'); toast('Restart cancelled'); await refresh(); });
+  actions.stop = async (_, btn) => {
+    const failed = info.workers.phase === 'failed';
+    const others = info.incomingUrls.length - (liveURL() ? 1 : 0);
+    const { ok } = await confirm({
+      title: failed ? 'Stop trying to capture this stream?' : 'Stop the stream?',
+      message: `${failed ? 'No worker starts it any more, also when one recovers.' : 'The capture ends here. The transcript so far is kept.'}${others > 0 ? ` The rest of the queue is removed too (${plural(others, 'stream')}).` : ''}`,
+      okLabel: failed ? 'Stop trying' : 'Stop stream',
     });
-  }
-  function closeConfirm(ok) {
-    const checked = ok && confirmCheckboxRow.classList.contains('show') && confirmCheckboxEl.checked;
-    confirmModal.classList.remove('show');
-    if (confirmResolver) confirmResolver({ ok: !!ok, checked });
-    confirmResolver = null;
-  }
-  confirmOkBtn.addEventListener('click', () => closeConfirm(true));
-  confirmCancelBtn.addEventListener('click', () => closeConfirm(false));
-  confirmModal.addEventListener('click', (e) => { if (e.target === confirmModal) closeConfirm(false); });
+    if (ok) await run(btn, async () => { await api('POST', '/stop'); stopping = true; toast(failed ? 'The stream was removed from the queue' : 'Stop requested'); await refresh(); });
+  };
 
-  // ---------- Toasts ----------
-  function toast(message, kind = '') {
-    const el = document.createElement('div');
-    el.className = `toast ${kind}`;
-    el.textContent = message;
-    toastsEl.appendChild(el);
-    setTimeout(() => {
-      el.style.transition = 'opacity 0.3s';
-      el.style.opacity = '0';
-      setTimeout(() => el.remove(), 300);
-    }, 3500);
+  // ---------- Streams: queue ----------
+  // The queued address of the stream that is live now, or ''.
+  function liveURL() {
+    const s = currentStream();
+    return (s && info.incomingUrls.find((u) => u === s.url || u.includes(s.id))) || '';
   }
 
-  // ---------- API ----------
-  async function api(method, route, body) {
-    const key = getKey();
-    if (!key) throw new Error('not-authenticated');
-    const res = await fetch(`${apiBase}/admin${route}`, {
-      method,
-      headers: {
-        'X-Admin-Key': key,
-        ...(body !== undefined ? { 'Content-Type': 'application/json' } : {})
-      },
-      body: body !== undefined ? JSON.stringify(body) : undefined,
-    });
-    if (res.status === 403 || res.status === 401) {
-      setAuthState('bad');
-      showAuthModal();
-      throw new Error('forbidden');
-    }
-    if (res.status === 204) return null;
-    if (!res.ok) {
-      const text = await res.text();
-      throw new Error(`${res.status} ${res.statusText}: ${text}`);
-    }
-    const ct = res.headers.get('Content-Type') || '';
-    if (ct.includes('application/json')) return res.json();
-    return res.text();
-  }
-
-  // ---------- Render ----------
-  function timeAgo(unix) {
-    if (!unix) return 'never';
-    const diff = Math.max(0, Math.floor(Date.now() / 1000) - unix);
-    if (diff < 60) return `${diff}s ago`;
-    if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
-    if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
-    return `${Math.floor(diff / 86400)}d ago`;
-  }
-  function escapeHtml(s) {
-    return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-  }
-
-  function render(info) {
-    // Worker
-    if (info.worker) {
-      const online = info.worker.isActive;
-      workerStatusEl.innerHTML = `<span class="dot ${online ? 'online' : 'offline'}"></span>${online ? 'Online' : 'Offline'}`;
-      workerMetaEl.innerHTML = `<span class="mono">${escapeHtml(info.worker.workerVersion || ',')}</span> · last seen ${timeAgo(info.worker.lastSeen)}`;
-    } else {
-      workerStatusEl.innerHTML = `<span class="dot offline"></span>Unknown`;
-      workerMetaEl.textContent = 'no status reported';
-    }
-
-    // Discord bot. The dot answers "is anything wrong": green only when the
-    // gateway is healthy AND announcements can actually reach this channel.
-    renderDiscordBot(info.discordBot);
-
-    // Clients
-    clientCountEl.textContent = String(info.connectedClients ?? 0);
-
-    // Server
-    serverVersionEl.textContent = info.server?.version || ',';
-    serverBuildEl.textContent = info.server?.buildTime || '';
-
-    // Streams
-    const streams = info.streams || [];
-    streamsCountEl.textContent = `${streams.length} stored`;
-    if (streams.length === 0) {
-      streamsBodyEl.innerHTML = '<div class="empty">No streams yet.</div>';
-    } else {
-      streamsBodyEl.innerHTML = streams.map(s => {
-        const isLive = !!s.isLive;
-        const startedAgo = s.startTime ? timeAgo(parseInt(s.startTime, 10)) : ',';
-        // Live streams cannot be deleted: the worker would resync on its next
-        // push and resurrect the stream. Show a disabled button + hint so the
-        // admin understands why and what to do instead.
-        const deleteBtn = isLive
-          ? `<span class="row-hint">stop to delete</span>
-             <button class="danger small" disabled title="Live streams can't be deleted. Click 'Stop current stream' below first, then delete once it's marked Past.">Delete</button>`
-          : `<button class="danger small" data-stream-id="${escapeHtml(s.streamId)}" data-stream-title="${escapeHtml(s.streamTitle || '')}">Delete</button>`;
-        return `
-          <div class="row">
-            <div class="row-main">
-              <div class="row-title">
-                ${isLive ? '<span class="pill live">Live</span> ' : '<span class="pill past">Past</span> '}
-                ${escapeHtml(s.streamTitle || '(untitled)')}
-              </div>
-              <div class="row-meta">
-                <span class="stream-id">${escapeHtml(s.streamId)}</span>
-                · started ${startedAgo}
-                · ${escapeHtml(s.mediaType || 'none')}
-              </div>
-            </div>
-            <div class="row-actions">
-              <button class="ghost small" data-edit-id="${escapeHtml(s.streamId)}" title="Correct this stream's title, start time, or media type.">Edit</button>
-              ${deleteBtn}
-            </div>
-          </div>
-        `;
-      }).join('');
-      streamsBodyEl.querySelectorAll('button[data-stream-id]').forEach(btn => {
-        btn.addEventListener('click', () => onDeleteStream(btn.dataset.streamId, btn.dataset.streamTitle));
-      });
-      // The modal edits the whole row, so it is handed the stream object from
-      // the last /info rather than a fan of data- attributes.
-      streamsBodyEl.querySelectorAll('button[data-edit-id]').forEach(btn => {
-        const stream = streams.find(s => s.streamId === btn.dataset.editId);
-        btn.addEventListener('click', () => { if (stream) showEditStreamModal(stream); });
-      });
-    }
-
-    // Incoming
-    const urls = info.incomingUrls || [];
-    incomingCountEl.textContent = `${urls.length} queued`;
-    if (urls.length === 0) {
-      incomingBodyEl.innerHTML = '<div class="empty">Nothing queued.</div>';
-    } else {
-      incomingBodyEl.innerHTML = urls.map(u => `
-        <div class="row">
-          <div class="row-main">
-            <div class="url-text">${escapeHtml(u)}</div>
-          </div>
-          <div class="row-actions">
-            <button class="danger small" data-url="${escapeHtml(u)}">Remove</button>
-          </div>
+  function renderQueue() {
+    const v = info.workers;
+    const current = liveURL();
+    const state = { starting: 'being started now', failed: 'could not be started' }[v.phase] || 'being captured now';
+    const rows = info.incomingUrls.map((u) => {
+      // Ended ones say nothing: every stream of a Twitch channel has its address.
+      const found = (info.detections || []).find((d) => d.url === u && !d.endedAt);
+      const meta = [found && found.title ? shortURL(u) : '', u === current ? state : ''].filter(Boolean).join(' · ');
+      return `<li class="row">
+        <div class="main">
+          <div class="title">${link(u, (found && found.title) || shortURL(u))}</div>
+          ${meta ? `<div class="meta">${esc(meta)}</div>` : ''}
         </div>
-      `).join('');
-      incomingBodyEl.querySelectorAll('button[data-url]').forEach(btn => {
-        btn.addEventListener('click', () => onRemoveIncoming(btn.dataset.url));
-      });
-    }
-
-    // Restart status
-    if (info.restartPending) {
-      restartStatusEl.innerHTML = '<span class="pill warning">Restart pending</span>';
-      cancelRestartBtn.style.display = '';
-    } else {
-      restartStatusEl.textContent = 'no restart pending';
-      cancelRestartBtn.style.display = 'none';
-    }
-
-    // Membership keys live behind their own tab. The list is fetched from the
-    // archive server via a separate proxied request, so we don't fetch it on
-    // every 5s /info poll - only the first time the tab is available (and after
-    // mutations). generate/delete both re-list, so no manual reload is needed.
-    if (info.membershipEnabled) {
-      membershipTabBtn.style.display = '';
-      if (!membershipLoaded) {
-        membershipLoaded = true;
-        refreshMembership();
-      }
-    } else {
-      membershipTabBtn.style.display = 'none';
-      membershipLoaded = false;
-      // If the feature became unavailable while the user was on that tab,
-      // fall back to the worker tab so they aren't stranded on a hidden panel.
-      if (membershipPanel.classList.contains('active')) showTab('worker');
-    }
-
-    // The live-detection cards on the Notifications tab read from /info too.
-    if (notifyLoaded) renderNotifyTab();
+        ${u === current ? '' : `<div class="actions"><button type="button" class="quiet" data-action="unqueue" data-id="${esc(u)}">Remove</button></div>`}
+      </li>`;
+    });
+    const by = [detectionQueues() ? 'live detection' : '', botWanted(info.discordBot || {}) ? 'the Discord bot' : ''].filter(Boolean).join(' and ');
+    list($('queue-body'), 'queue', rows, `Nothing is queued. ${by ? `Streams are added here by ${by}.` : 'Streams are only added here by hand.'}`);
+    $('clear-queue').hidden = !!currentStream() || info.incomingUrls.length < 2;
   }
 
-  // Render the Discord bot stat card. `bot` is info.discordBot: gateway state
-  // plus per-channel mapping info. Detail strings from the server are set via
-  // textContent, never innerHTML - they can embed raw error text.
-  function renderDiscordBot(bot) {
-    function set(dotClass, value, meta) {
-      discordStatusEl.innerHTML = `<span class="dot ${dotClass}"></span>${value}`;
-      discordMetaEl.textContent = meta;
+  $('add-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const url = $('add-url').value.trim();
+    if (!url) return;
+    run($('add-form').querySelector('button'), async () => {
+      await api('POST', '/incoming', { url });
+      $('add-url').value = '';
+      toast('Added to the queue');
+      await refresh();
+    });
+  });
+  actions.unqueue = (url, btn) => run(btn, async () => { await api('DELETE', `/incoming?url=${encodeURIComponent(url)}`); toast('Removed from the queue'); await refresh(); });
+  actions['clear-queue'] = async (_, btn) => {
+    const { ok } = await confirm({ title: 'Remove everything from the queue?', message: `${plural(info.incomingUrls.length, 'stream')} will be removed. A worker that is opening one of them stops.`, okLabel: 'Remove all' });
+    if (ok) await run(btn, async () => { await api('POST', '/stop'); toast('The queue is empty'); await refresh(); });
+  };
+
+  // ---------- Streams: workers ----------
+  function renderWorkers() {
+    const v = info.workers;
+    const rows = v.workers.map((w) => {
+      const roles = [w.id === v.current && 'Has the channel', w.id === v.preferred && 'Preferred'].filter(Boolean).join(' · ');
+      return `<li class="row">
+        <div class="main">
+          <div class="title">${esc(workerName(w.id))}</div>
+          ${roles ? `<div class="meta">${roles}</div>` : ''}
+          ${w.online ? '' : `<div class="meta bad">Offline, last seen ${time(w.lastSeen)}</div>`}
+          ${w.paused ? '<div class="meta warn">Paused on the site admin page</div>' : ''}
+          ${w.problem ? `<div class="meta bad">${esc(w.problem)}</div>` : ''}
+          <div class="meta">${esc(w.version || 'unknown version')}</div>
+        </div>
+        ${w.id === v.preferred || v.workers.length < 2 && !v.preferred ? '' : `<div class="actions"><button type="button" class="quiet" data-action="prefer" data-id="${esc(w.id)}">Make preferred</button></div>`}
+      </li>`;
+    });
+    let foot = '';
+    if (v.preferredByAdmin) {
+      const back = v.configPreferred ? `Go back to ${esc(workerName(v.configPreferred))}` : 'Remove the preference';
+      foot = `<p class="small muted">The preferred worker was changed here. <button type="button" class="link" data-action="prefer" data-id="">${back}</button>${v.configPreferred ? ', as in the server config' : ''}</p>`;
+    } else if (!v.preferred && v.workers.length > 1) {
+      foot = '<p class="small muted">No worker is preferred, so the channel stays on the one that has it.</p>';
     }
-    if (!bot || bot.state === 'off') {
-      set('', 'Off', 'not configured - queue stream URLs by hand');
-    } else if (bot.state === 'down') {
-      set('offline', 'Offline', bot.detail || 'gateway disconnected - announcements are being missed');
-    } else if (bot.state === 'stale') {
-      set('warn', 'Reconnecting', bot.detail || 'gateway went silent; forcing reconnects');
-    } else if (!bot.channelMapped) {
-      set('warn', 'Online', "connected, but this channel has no announcement name mapped - its streams will never be auto-queued");
-    } else if (!bot.listeningChannels) {
-      set('warn', 'Online', 'connected, but listening on no Discord channels - announcements will never match');
-    } else {
-      set('online', 'Online', `last heartbeat ${timeAgo(bot.lastHeartbeatAck)}`);
-    }
+    setHTML($('workers-body'), rows.length ? `<ul class="list">${rows.join('')}</ul>${foot}` : '<p class="empty">None have reported this channel.</p>');
   }
+  actions.prefer = (id, btn) => run(btn, async () => {
+    const v = await api('PUT', '/worker', { preferred: id });
+    const name = workerName(v.preferred);
+    toast(!v.preferred ? 'No worker is preferred now'
+      : v.preferred === v.current ? `${name} has the channel`
+      : v.phase === 'captured' ? `${name} gets the channel after this stream`
+      : `${name} is preferred, but can't take the channel right now`);
+    await refresh();
+  });
 
-  // ---------- Edit stream ----------
-  // Stored start times are unix seconds; the picker works in the admin's local
-  // time zone, so every value crossing this boundary is converted explicitly
-  // rather than relying on Date's string parsing.
-  let editStreamTarget = null;
+  // ---------- Streams: past ----------
+  function renderPast() {
+    const rows = info.streams.filter((s) => !s.isLive).map((s) => {
+      const start = Number(s.startTime);
+      const by = (info.streamWorkers || {})[s.streamId];
+      return `<li class="row">
+        <div class="main">
+          <div class="title">${esc(s.streamTitle || '(untitled)')}</div>
+          <div class="meta">${[start ? absolute(start) : 'no start time', mediaLabel(s), by ? workerName(by) : '', s.streamId].filter(Boolean).map(esc).join(' · ')}</div>
+        </div>
+        <div class="actions">
+          <button type="button" class="quiet" data-action="edit" data-id="${esc(s.streamId)}">Edit</button>
+          <button type="button" class="quiet danger" data-action="delete-stream" data-id="${esc(s.streamId)}">Delete</button>
+        </div>
+      </li>`;
+    });
+    list($('past-body'), 'past', rows, 'No streams yet.');
+  }
+  actions['delete-stream'] = async (id, btn) => {
+    const s = info.streams.find((x) => x.streamId === id);
+    const { ok, checked } = await confirm({
+      title: 'Delete this stream?',
+      message: `“${(s && s.streamTitle) || id}” and its transcript are removed. This cannot be undone.`,
+      okLabel: 'Delete stream',
+      checkbox: { label: 'Also delete its media files', hint: 'Audio, video, clips and frames. Otherwise they stay in storage.' },
+    });
+    if (ok) await run(btn, async () => { await api('DELETE', `/stream/${encodeURIComponent(id)}${checked ? '?media=true' : ''}`); toast(checked ? 'Stream and media deleted' : 'Stream deleted, media kept'); await refresh(); });
+  };
 
-  function toLocalInputValue(unix) {
+  // ---------- Streams: edit ----------
+  // Start times are unix seconds; the field works in the admin's own time zone.
+  let editing = null;
+  function toLocalInput(unix) {
     const d = new Date(unix * 1000);
     const pad = (n) => String(n).padStart(2, '0');
     return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
   }
-
-  function formatAbsolute(unix) {
-    return new Date(unix * 1000).toLocaleString();
-  }
-
-  function showEditStreamModal(stream) {
-    const startTime = parseInt(stream.startTime, 10);
-    const validStart = Number.isFinite(startTime) && startTime > 0;
-    const mediaType = ['audio', 'video', 'none'].includes(stream.mediaType) ? stream.mediaType : 'none';
-    // Remember what we started from, so only genuinely changed fields are sent
-    // and a concurrent edit to another field isn't clobbered.
-    editStreamTarget = {
-      streamID: stream.streamId,
-      title: stream.streamTitle || '',
-      startTime: validStart ? startTime : null,
-      mediaType,
-    };
-
-    editStreamMessageEl.textContent = validStart
-      ? `"${stream.streamTitle || stream.streamId}" currently starts at ${formatAbsolute(startTime)}. Everything viewers see is timed against this.`
-      : `"${stream.streamTitle || stream.streamId}" has no usable start time recorded. Set when it actually began.`;
-    // A live stream's details are part of what the worker pushes on its next
-    // full resync, so an edit made now may not survive it.
-    editStreamWarnEl.textContent = stream.isLive
-      ? 'This stream is live - the worker may overwrite these details the next time it resyncs.'
-      : '';
-    editStreamWarnEl.classList.toggle('warn', !!stream.isLive);
-
-    editStreamTitleInput.value = editStreamTarget.title;
-    editStreamStartInput.value = toLocalInputValue(validStart ? startTime : Math.floor(Date.now() / 1000));
-    editStreamMediaSelect.value = mediaType;
-
-    editStreamModal.classList.add('show');
-    setTimeout(() => editStreamTitleInput.focus(), 50);
-  }
-
-  function hideEditStreamModal() {
-    editStreamModal.classList.remove('show');
-    editStreamTarget = null;
-  }
-
-  editStreamCancelBtn.addEventListener('click', hideEditStreamModal);
-  editStreamModal.addEventListener('click', (e) => { if (e.target === editStreamModal) hideEditStreamModal(); });
-
-  editStreamForm.addEventListener('submit', (e) => {
+  actions.edit = (id) => {
+    const s = info.streams.find((x) => x.streamId === id);
+    if (!s) return;
+    const start = Number(s.startTime) > 0 ? Number(s.startTime) : null;
+    // What the fields started as, so that only what was changed is sent.
+    editing = { id, title: s.streamTitle || '', start, media: ['audio', 'video'].includes(s.mediaType) ? s.mediaType : 'none' };
+    $('edit-name').value = editing.title;
+    $('edit-start').value = toLocalInput(start || Math.floor(Date.now() / 1000));
+    $('edit-media').value = editing.media;
+    $('edit-note').textContent = !start ? 'No start time was recorded. Enter when the stream began.' : s.isLive ? 'This stream is live, so its worker may overwrite your change.' : '';
+    $('edit-error').hidden = true;
+    $('edit').showModal();
+  };
+  ui.closeOnBackdrop($('edit'));
+  $('edit-cancel').addEventListener('click', () => $('edit').close());
+  $('edit-form').addEventListener('submit', (e) => {
     e.preventDefault();
-    if (!editStreamTarget) return;
-    const before = editStreamTarget;
-
-    // datetime-local has no zone, so this parses in the admin's own time zone ,
-    // which is what they typed.
-    const seconds = Math.floor(new Date(editStreamStartInput.value).getTime() / 1000);
-    if (!Number.isFinite(seconds)) {
-      toast('Enter a valid date and time', 'error');
-      return;
-    }
-
-    // Send only what actually changed: the server leaves absent fields alone.
+    const start = Math.floor(new Date($('edit-start').value).getTime() / 1000);
     const body = {};
-    const title = editStreamTitleInput.value.trim();
-    if (title !== before.title) body.streamTitle = title;
-    if (seconds !== before.startTime) body.startTime = seconds;
-    if (editStreamMediaSelect.value !== before.mediaType) body.mediaType = editStreamMediaSelect.value;
-
-    const changed = Object.keys(body);
-    if (changed.length === 0) {
-      hideEditStreamModal();
-      toast('Nothing changed');
-      return;
-    }
-
-    withButton(editStreamForm.querySelector('button[type="submit"]'), async () => {
-      await api('POST', `/stream/${encodeURIComponent(before.streamID)}`, body);
-      hideEditStreamModal();
-      toast(`Stream updated (${changed.join(', ')})`, 'success');
+    if ($('edit-name').value.trim() !== editing.title) body.streamTitle = $('edit-name').value.trim();
+    if (start !== editing.start) body.startTime = start;
+    if ($('edit-media').value !== editing.media) body.mediaType = $('edit-media').value;
+    if (!Object.keys(body).length) { $('edit').close(); return; }
+    run($('edit-form').querySelector('[type="submit"]'), async () => {
+      try { await api('POST', `/stream/${encodeURIComponent(editing.id)}`, body); } catch (err) {
+        if (err.signedOut) throw err;
+        $('edit-error').textContent = err.message;
+        $('edit-error').hidden = false;
+        return;
+      }
+      $('edit').close();
+      toast('Stream updated');
       await refresh();
     });
+  });
+
+  function renderStreams() { renderNow(); renderQueue(); renderWorkers(); renderPast(); }
+
+  function renderFooter() {
+    const bot = info.discordBot || {};
+    const built = Date.parse(info.server.buildTime);
+    const parts = [
+      `${plural(info.connectedClients, 'viewer')} connected`,
+      bot.state === 'ok' ? `Discord bot online${botWanted(bot) ? '' : ', not used for this channel'}` : '',
+      `Server ${esc(info.server.version || 'version unknown')}${built ? `, built ${esc(absolute(built / 1000))}` : ''}`,
+    ];
+    setHTML($('footer'), parts.filter(Boolean).join(' · '));
+  }
+
+  // ---------- Notifications ----------
+  const platformName = (p) => ({ youtube: 'YouTube', twitch: 'Twitch' }[p] || p);
+
+  async function loadNotifications() {
+    notifications = await api('GET', '/notifications');
+    renderNotifications();
+  }
+  function renderNotifications() {
+    renderDetection();
+    if (!notifications) return;
+    renderEvents();
+    renderLog();
+    renderDetections();
+  }
+
+  function renderDetection() {
+    const ld = info.liveDetect;
+    const on = !!(ld && ld.enabled);
+    const legs = (on && ld.legs) || [];
+    $('check').hidden = !(on && info.liveDetectYouTube);
+    $('sources').hidden = !legs.length;
+    if (!on) {
+      setHTML($('detection-body'), '<p>Off, so nothing is detected or announced. To turn it on, set <code>liveDetect.enabled</code> in the server config.</p>');
+      return;
+    }
+    const lines = [sources.summary(legs)];
+    lines.push(ld.shadowMode
+      ? '<p>Detected streams are announced but not captured. To queue them as well, set <code>liveDetect.queueIncoming</code> in the server config.</p>'
+      : '<p>Detected streams are added to the queue.</p>');
+    const q = ld.quota || {};
+    if (q.unitsBlocked) lines.push('<p class="bad">The YouTube quota for today is used up.</p>');
+    else if (q.unitBudget) lines.push(`<p class="muted small">${(q.unitsSpent || 0).toLocaleString()} of ${q.unitBudget.toLocaleString()} YouTube quota units used today</p>`);
+    setHTML($('detection-body'), lines.join(''));
+
+    setHTML($('sources-title'), `All sources (${legs.length})`);
+    setHTML($('sources-body'), sources.list(legs));
+  }
+
+  function gap(seconds) {
+    return seconds > 0 ? `at least ${duration(seconds)} apart` : 'no minimum gap';
+  }
+  function renderEvents() {
+    const rows = notifications.events.map((ev) => `<li class="row ${ev.enabled ? '' : 'off'}">
+      <div class="main">
+        <div class="title">${esc(ev.name)}${ev.enabled ? '' : ' <span class="tag">Paused</span>'}</div>
+        <div class="meta">By ${esc(ev.owner || 'an unknown account')} · on ${esc(triggers(ev.triggers))} · ${gap(ev.cooldownSeconds)}</div>
+        <div class="meta">${ev.webhooks.length ? `To ${ev.webhooks.map((h) => esc(webhook(h))).join(', ')}` : 'No webhooks'} · ${ev.sentCount ? `sent ${plural(ev.sentCount, 'time')}, last ${time(ev.lastSentAt)}` : 'never sent'}</div>
+        ${ev.lastError ? `<div class="meta bad">Failed ${time(ev.lastErrorAt)}: ${esc(ev.lastError)}</div>` : ''}
+      </div>
+      <div class="actions"><button type="button" class="quiet danger" data-action="delete-event" data-id="${ev.id}">Delete</button></div>
+    </li>`);
+    list($('events-body'), 'events', rows, 'None on this channel. People create them on the live-transcript site, with their own account.');
+  }
+  actions['delete-event'] = async (id, btn) => {
+    const ev = notifications.events.find((e) => String(e.id) === id);
+    if (!ev) return;
+    const { ok } = await confirm({
+      title: 'Delete this notification event?',
+      message: `“${ev.name}” by ${ev.owner || 'an unknown account'} stops posting and is removed. Its owner keeps the account and the webhooks in Discord. This cannot be undone.`,
+      okLabel: 'Delete event',
+    });
+    if (ok) await run(btn, async () => { await api('DELETE', `/notifications/${encodeURIComponent(id)}`); toast(`Deleted “${ev.name}”`); await loadNotifications(); });
+  };
+
+  const statusTag = {
+    failed: '<span class="tag bad">Failed</span>', partial: '<span class="tag warn">Partly sent</span>',
+    suppressed: '<span class="tag muted">Suppressed</span>', test: '<span class="tag muted">Test</span>',
+  };
+  function renderLog() {
+    const rows = notifications.log.map((e) => {
+      const count = e.status === 'suppressed' ? '' : e.webhooks === 1 && e.delivered === 1 ? '' : `${e.delivered} of ${plural(e.webhooks, 'webhook')}`;
+      return `<li class="row"><div class="main">
+        <div class="title">${link(e.url, e.title || shortURL(e.url) || e.broadcastId || '(untitled)')} ${statusTag[e.status] || ''}</div>
+        <div class="meta">${[time(e.sentAt), esc(triggers([e.trigger])), `${esc(e.eventName || '(unnamed)')}${e.owner ? ` by ${esc(e.owner)}` : ''}`, count].filter(Boolean).join(' · ')}</div>
+        ${e.detail ? `<div class="meta ${e.status === 'failed' ? 'bad' : e.status === 'partial' ? 'warn' : ''}">${esc(e.detail)}</div>` : ''}
+      </div></li>`;
+    });
+    list($('log-body'), 'log', rows, 'Nothing has been sent yet.');
+    $('clear-log').hidden = !rows.length;
+  }
+
+  // Live broadcasts come with /info, everything else with /notifications.
+  function renderDetections() {
+    const items = (info.detections || []).map((d) => {
+      const delay = d.startedAt && d.detectedAt ? d.detectedAt - d.startedAt : null;
+      const found = delay === null ? '' : delay < 0 ? 'found before it started' : `found ${duration(delay, true)} after it started`;
+      return { at: d.detectedAt, url: d.url, title: d.title || shortURL(d.url) || d.broadcastId, kind: 'live', platform: d.platform, more: [found, d.endedAt ? `ended ${time(d.endedAt)}` : 'still live'] };
+    }).concat((notifications.videos || []).map((v) => ({
+      at: v.detectedAt, url: v.url, title: v.title || shortURL(v.url) || v.videoId, kind: v.kind, platform: v.platform,
+      more: [v.kind === 'scheduled' && v.scheduledAt ? `starts ${esc(absolute(v.scheduledAt))}` : ''],
+    }))).sort((a, b) => b.at - a.at).slice(0, 25);
+    const rows = items.map((i) => `<li class="row"><div class="main">
+      <div class="title">${link(i.url, i.title)}</div>
+      <div class="meta">${[time(i.at), `${esc(triggers([i.kind]))} on ${esc(platformName(i.platform))}`, ...i.more].filter(Boolean).join(' · ')}</div>
+    </div></li>`);
+    list($('detections-body'), 'detections', rows, 'Nothing has been detected yet.');
+    $('clear-detections').hidden = !rows.length;
+  }
+
+  actions['clear-log'] = async (_, btn) => {
+    const { ok } = await confirm({ title: 'Clear the recent deliveries?', message: 'The list is emptied. What is sent from now on does not change.', okLabel: 'Clear list' });
+    if (ok) await run(btn, async () => { await api('DELETE', '/notifications/log'); await loadNotifications(); });
+  };
+  actions['clear-detections'] = async (_, btn) => {
+    const { ok } = await confirm({
+      title: 'Clear the recent detections?',
+      message: 'Live streams, streams that ended in the last hour and videos from the last 6 hours stay in the list. They keep the same thing from being announced twice.',
+      okLabel: 'Clear list',
+    });
+    if (ok) await run(btn, async () => { await api('DELETE', '/notifications/detections'); await refresh(); });
+  };
+
+  // ---------- Notifications: check a video ----------
+  // Answers and refusals stay below the form: they say what to do next.
+  const showResult = (html) => setHTML($('check-result'), html);
+  const ask = (btn, fn) => run(btn, async () => {
+    showResult('');
+    try { await fn(); } catch (e) {
+      if (e.signedOut) throw e;
+      showResult(`<p class="bad">${esc(e.message)}</p>`);
+    }
+  });
+
+  $('check-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const url = $('check-url').value.trim();
+    if (!url) return;
+    ask($('check-btn'), async () => {
+      const c = await api('POST', '/livedetect/check', { url });
+      const next = {
+        live: 'It is live. Detection records it and sends its notifications within seconds.',
+        upcoming: `It has not started yet${c.scheduledStart ? ` (${absolute(c.scheduledStart)})` : ''}. Detection is watching it.`,
+        ended: 'It has already ended, so there is nothing to detect.',
+      }[c.state] || 'YouTube did not say whether it is live. Detection keeps watching it.';
+      const notes = [];
+      if (c.actualStart && c.state === 'live') notes.push(`It started ${time(c.actualStart)}.`);
+      if (c.membersOnly) notes.push('It is members-only.');
+      else if (!c.membersOnlyChecked) notes.push('Whether it is members-only could not be checked, so it is treated as public.');
+      if (c.unretired) notes.push('Detection had wrongly given up on this video, which is why it was missed.');
+      const missing = c.state === 'live' && !info.incomingUrls.includes(c.url) && !info.streams.some((s) => s.isLive && s.streamId === c.videoId);
+      showResult(`<div class="lines">
+        <p>${link(c.url, c.title || c.videoId)}</p>
+        <p>${esc(next)}</p>
+        ${notes.length ? `<p class="muted">${notes.join(' ')}</p>` : ''}
+        ${missing ? `<p><button type="button" data-action="queue-checked" data-id="${esc(c.url)}">Add to queue</button></p>` : ''}
+        <p class="muted small">${plural(c.checksRemaining, 'check')} left today</p>
+      </div>`);
+      await refresh();
+    });
+  });
+  actions['queue-checked'] = (url, btn) => run(btn, async () => {
+    await api('POST', '/incoming', { url });
+    btn.remove();
+    toast('Added to the queue');
+    await refresh();
+  });
+
+  actions.discover = (_, btn) => ask(btn, async () => {
+    showResult('<p class="muted">Looking for new videos. This can take up to 45 seconds.</p>');
+    const s = await api('POST', '/livedetect/discover');
+    const found = (s.found || []).concat(s.foundMembersOnly || []);
+    const partial = s.failures || s.budgetRefused || s.timedOut;
+    const lines = [found.length ? `<p>Found ${plural(found.length, 'new video')} on this channel: ${found.map((id) => link(`https://www.youtube.com/watch?v=${encodeURIComponent(id)}`, id)).join(', ')}</p>`
+      : !s.playlistsRead && partial ? '' : '<p>Found nothing new on this channel.</p>'];
+    if (s.foundOtherChannels) lines.push(`<p class="muted">${plural(s.foundOtherChannels, 'new video')} on other channels.</p>`);
+    if (s.budgetRefused) lines.push('<p class="bad">Not every channel was looked at: the YouTube quota for today is used up.</p>');
+    else if (s.timedOut) lines.push('<p class="bad">Not every channel was looked at: it took too long.</p>');
+    else if (s.failures) lines.push(`<p class="bad">${s.playlistsRead ? `${plural(s.failures, 'playlist')} could not be read, so something may be missing.` : 'YouTube could not be read.'}</p>`);
+    showResult(`<div class="lines">${lines.join('')}</div>`);
+    await refresh();
   });
 
   // ---------- Membership keys ----------
-  // Format an RFC3339 expiry into an absolute date plus a relative hint.
-  function formatExpiry(iso) {
-    if (!iso) return 'unknown';
-    const t = Date.parse(iso);
-    if (isNaN(t)) return escapeHtml(iso);
-    const date = new Date(t).toLocaleString();
-    const diffDays = Math.round((t - Date.now()) / 86400000);
-    let rel;
-    if (diffDays < 0) rel = `expired ${-diffDays}d ago`;
-    else if (diffDays === 0) rel = 'expires today';
-    else rel = `expires in ${diffDays}d`;
-    return `${escapeHtml(date)} · ${rel}`;
+  async function loadMembership() {
+    const keys = (await api('GET', '/membership')) || [];
+    $('delete-keys').hidden = !keys.length;
+    const rows = keys.map((k) => {
+      const t = Date.parse(k.expiresAt);
+      const days = Math.round((t - Date.now()) / 86400000);
+      const when = isNaN(t) ? '' : t < Date.now() ? `<div class="meta bad">Expired ${esc(absolute(t / 1000))}</div>` : `<div class="meta">Expires ${esc(absolute(t / 1000))}, ${days < 1 ? 'in less than a day' : `in ${plural(days, 'day')}`}</div>`;
+      return `<li class="row"><div class="main"><div class="mono">${esc(k.key)}</div>${when}</div>
+        <div class="actions"><button type="button" class="quiet" data-action="copy-key" data-id="${esc(k.key)}">Copy</button></div></li>`;
+    });
+    list($('membership-body'), 'membership', rows, 'There are no keys, so nobody can open the members-only content.');
   }
-
-  function renderMembership(keys) {
-    keys = keys || [];
-    membershipCountEl.textContent = `${keys.length} key${keys.length === 1 ? '' : 's'}`;
-    if (keys.length === 0) {
-      membershipBodyEl.innerHTML = '<div class="empty">No keys. Generate one to grant access.</div>';
-      return;
+  async function copyKey(key, done, failed) {
+    try { await navigator.clipboard.writeText(key); toast(done); } catch { toast(failed, 'error'); }
+  }
+  actions['copy-key'] = (key) => copyKey(key, 'Key copied', 'The browser did not allow copying. Select the key and copy it yourself.');
+  actions['generate-key'] = async (_, btn) => {
+    if ($('membership-body').querySelectorAll('.row').length >= 2) {
+      const { ok } = await confirm({ title: 'Replace the oldest key?', message: 'This channel already has two keys. The oldest one stops working.', okLabel: 'Generate key' });
+      if (!ok) return;
     }
-    membershipBodyEl.innerHTML = keys.map(k => `
-      <div class="row">
-        <div class="row-main">
-          <div class="row-title mono">${escapeHtml(k.key)}</div>
-          <div class="row-meta">${formatExpiry(k.expiresAt)}</div>
-        </div>
-        <div class="row-actions">
-          <button class="ghost small" data-copy-key="${escapeHtml(k.key)}">Copy</button>
-        </div>
-      </div>
-    `).join('');
-    membershipBodyEl.querySelectorAll('button[data-copy-key]').forEach(btn => {
-      btn.addEventListener('click', () => copyKey(btn.dataset.copyKey));
+    await run(btn, async () => {
+      const k = await api('POST', '/membership');
+      await loadMembership();
+      if (k && k.key) await copyKey(k.key, 'Key generated and copied', 'The key was generated, but the browser did not allow copying it.');
     });
-  }
+  };
+  actions['delete-keys'] = async (_, btn) => {
+    const { ok } = await confirm({ title: 'Delete all membership keys?', message: 'Everyone who uses one loses access at once. This cannot be undone.', okLabel: 'Delete all keys' });
+    if (ok) await run(btn, async () => { await api('DELETE', '/membership'); toast('All keys deleted'); await loadMembership(); });
+  };
 
-  async function copyKey(key) {
-    try {
-      await navigator.clipboard.writeText(key);
-      toast('Key copied to clipboard', 'success');
-    } catch {
-      toast('Copy failed - select and copy manually', 'error');
-    }
-  }
+  // ---------- Staying up to date ----------
+  refresh();
+  // Covers what the poll below leaves out: heartbeats and the viewer count.
+  session.keepFresh(60000);
 
-  async function refreshMembership() {
-    try {
-      const keys = await api('GET', '/membership');
-      renderMembership(keys);
-    } catch (e) {
-      if (e.message === 'forbidden' || e.message === 'not-authenticated') return;
-      membershipBodyEl.innerHTML = '<div class="empty">Could not load membership keys.</div>';
-      toast(`Membership load failed: ${e.message}`, 'error');
-    }
-  }
-
-  // ---------- Actions ----------
-  let inFlight = 0;
-  async function withButton(btn, fn) {
-    btn.disabled = true;
-    inFlight++;
-    try { await fn(); }
-    catch (e) {
-      if (e.message !== 'forbidden' && e.message !== 'not-authenticated') {
-        toast(friendlyError(e), 'error');
-      }
-    }
-    finally { btn.disabled = false; inFlight--; }
-  }
-
-  // api() errors read "400 Bad Request: <server text>". The server text is
-  // written for the admin; the status prefix is not.
-  function friendlyError(e) {
-    const msg = (e && e.message) || '';
-    const m = /^\d{3} [^:]*: ([\s\S]*)$/.exec(msg);
-    return (m ? m[1] : msg || 'Request failed').trim();
-  }
-
-  let hasLoadedOnce = false;
-  let lastInfo = null;
-  let membershipLoaded = false;
-  async function refresh() {
-    if (!getKey()) {
-      setAuthState(null);
-      showAuthModal();
-      return;
-    }
-    try {
-      const info = await api('GET', '/info');
-      setAuthState('ok');
-      lastInfo = info;
-      render(info);
-      hasLoadedOnce = true;
-      // A change-counter bump also fires for notification deliveries and
-      // rule edits, so the tab's own data is refreshed alongside /info once
-      // it has been opened.
-      if (notifyLoaded) refreshNotifications();
-    } catch (e) {
-      if (e.message === 'forbidden' || e.message === 'not-authenticated') return;
-      toast(`Refresh failed: ${e.message}`, 'error');
-      // If we've never successfully loaded (e.g. saved key + wrong base path
-      // → 404 on first try), surface the login modal so the user can either
-      // re-enter a key or use Logout to clear the bad saved one.
-      if (!hasLoadedOnce) showAuthModal();
-    }
-  }
-
-  async function onDeleteStream(streamID, title) {
-    const result = await confirmAction({
-      title: 'Delete stream?',
-      message: `Removes "${title || streamID}" and its transcript from the server. Media files are kept by default.`,
-      okLabel: 'Delete',
-      checkbox: {
-        label: 'Also delete media files from storage',
-        hint: 'Permanently removes audio, video, clips, and frame files for this stream.',
-        defaultChecked: false,
-      },
-    });
-    if (!result.ok) return;
-    const qs = result.checked ? '?media=true' : '';
-    await withButton(document.activeElement || stopBtn, async () => {
-      await api('DELETE', `/stream/${encodeURIComponent(streamID)}${qs}`);
-      toast(result.checked ? 'Stream and media deleted' : 'Stream deleted (media kept)', 'success');
-      await refresh();
-    });
-  }
-
-  async function onRemoveIncoming(url) {
-    await withButton(document.activeElement || stopBtn, async () => {
-      await api('DELETE', `/incoming?url=${encodeURIComponent(url)}`);
-      toast('Removed from queue', 'success');
-      await refresh();
-    });
-  }
-
-  addIncomingForm.addEventListener('submit', (e) => {
-    e.preventDefault();
-    const url = addIncomingInput.value.trim();
-    if (!url) return;
-    withButton(addIncomingForm.querySelector('button'), async () => {
-      await api('POST', '/incoming', { url });
-      addIncomingInput.value = '';
-      toast('Added to queue', 'success');
-      await refresh();
-    });
-  });
-
-  restartBtn.addEventListener('click', async () => {
-    const result = await confirmAction({
-      title: 'Restart worker?',
-      message: 'The worker will drop the current stream on its next poll. The incoming queue is left alone.',
-      okLabel: 'Restart',
-      danger: false,
-    });
-    if (!result.ok) return;
-    await withButton(restartBtn, async () => {
-      await api('POST', '/restart');
-      toast('Restart requested', 'success');
-      await refresh();
-    });
-  });
-
-  cancelRestartBtn.addEventListener('click', async () => {
-    await withButton(cancelRestartBtn, async () => {
-      await api('DELETE', '/restart');
-      toast('Restart cancelled', 'success');
-      await refresh();
-    });
-  });
-
-  stopBtn.addEventListener('click', async () => {
-    const result = await confirmAction({
-      title: 'Stop current stream?',
-      message: 'This clears every URL from the incoming queue and tells the worker to restart. The worker will be idle until something new is queued.',
-      okLabel: 'Stop',
-    });
-    if (!result.ok) return;
-    await withButton(stopBtn, async () => {
-      await api('POST', '/stop');
-      toast('Stop signal sent', 'success');
-      await refresh();
-    });
-  });
-
-  generateKeyBtn.addEventListener('click', async () => {
-    const result = await confirmAction({
-      title: 'Generate membership key?',
-      message: 'Creates a new key on the archive server. If 2 keys already exist, the oldest is removed.',
-      okLabel: 'Generate',
-      danger: false,
-    });
-    if (!result.ok) return;
-    await withButton(generateKeyBtn, async () => {
-      const key = await api('POST', '/membership');
-      toast('New membership key generated', 'success');
-      if (key && key.key) copyKey(key.key);
-      await refreshMembership();
-    });
-  });
-
-  deleteKeysBtn.addEventListener('click', async () => {
-    const result = await confirmAction({
-      title: 'Delete all membership keys?',
-      message: 'Removes every membership key for this channel on the archive server. Anyone using them will lose access immediately. This cannot be undone.',
-      okLabel: 'Delete all',
-    });
-    if (!result.ok) return;
-    await withButton(deleteKeysBtn, async () => {
-      await api('DELETE', '/membership');
-      toast('All membership keys deleted', 'success');
-      await refreshMembership();
-    });
-  });
-
-  // ---------- Notifications ----------
-  // The Notifications tab is the operator's view of the audience-facing side
-  // of live detection: the events accounts have created on the site for this
-  // channel (owners named, webhooks masked), the delivery log, the detection
-  // history and the legs. Nothing here edits an event; only delete.
-  let notifyData = null;
-  let notifyLoaded = false;
-
-  const TRIGGER_SHORT = { live: 'Live', scheduled: 'Scheduled', upload: 'Upload', short: 'Short' };
-
-  function triggerChip(id) {
-    return `<span class="chip trig-${escapeHtml(id)}">${escapeHtml(TRIGGER_SHORT[id] || id)}</span>`;
-  }
-  function statusPill(status) {
-    const labels = { sent: 'Sent', partial: 'Partial', failed: 'Failed', suppressed: 'Suppressed', test: 'Test' };
-    return `<span class="status-pill st-${escapeHtml(status)}">${escapeHtml(labels[status] || status)}</span>`;
-  }
-  function platformChip(platform) {
-    const label = platform === 'youtube' ? 'YouTube' : platform === 'twitch' ? 'Twitch' : platform;
-    return `<span class="chip plat-${escapeHtml(platform)}">${escapeHtml(label)}</span>`;
-  }
-  function humanGap(seconds) {
-    seconds = Number(seconds) || 0;
-    if (seconds <= 0) return 'no minimum gap';
-    if (seconds % 3600 === 0) return `${seconds / 3600}h between pings`;
-    if (seconds % 60 === 0) return `${seconds / 60}m between pings`;
-    return `${seconds}s between pings`;
-  }
-  function humanDuration(s) {
-    s = Math.max(0, Math.round(s));
-    if (s < 60) return `${s}s`;
-    const m = Math.floor(s / 60), r = s % 60;
-    if (m < 60) return r ? `${m}m ${r}s` : `${m}m`;
-    return `${Math.floor(m / 60)}h ${m % 60}m`;
-  }
-  function plural(n, word) { return `${n} ${word}${n === 1 ? '' : 's'}`; }
-
-  async function refreshNotifications() {
-    if (!getKey()) return;
-    try {
-      const data = await api('GET', '/notifications');
-      notifyData = data;
-      notifyLoaded = true;
-      renderNotifyTab();
-    } catch (e) {
-      if (e.message === 'forbidden' || e.message === 'not-authenticated') return;
-      notifyEventsBody.innerHTML = '<div class="empty">Could not load notification events.</div>';
-      toast(`Notifications load failed: ${friendlyError(e)}`, 'error');
-    }
-  }
-
-  function renderNotifyTab() {
-    renderNotifyStats();
-    renderNotifyEvents();
-    renderNotifyLog();
-    renderLiveDetect();
-  }
-
-  function renderNotifyStats() {
-    const ld = lastInfo && lastInfo.liveDetect;
-    const set = (statusEl, metaEl, dot, value, meta) => {
-      statusEl.innerHTML = `<span class="dot ${dot}"></span>${escapeHtml(value)}`;
-      metaEl.textContent = meta;
-    };
-    if (!ld || !ld.enabled) {
-      set(ldStatusEl, ldMetaEl, '', 'Disabled', 'liveDetect.enabled is off - nothing is being watched');
-    } else {
-      const legs = ld.legs || [];
-      const down = legs.filter(l => l.state === 'down').length;
-      const degraded = legs.filter(l => l.state === 'degraded').length;
-      if (down) set(ldStatusEl, ldMetaEl, 'offline', 'Problem', `${plural(down, 'leg')} down - see the legs card below`);
-      else if (degraded) set(ldStatusEl, ldMetaEl, 'warn', 'Degraded', `${plural(degraded, 'leg')} gone quiet - see the legs card below`);
-      else set(ldStatusEl, ldMetaEl, 'online', 'Healthy', `${plural(legs.length, 'leg')} running · watching ${plural(ld.watchlistSize || 0, 'video id')}`);
-    }
-
-    const queuing = notifyData ? notifyData.queueIncoming : (ld && !ld.shadowMode);
-    if (!ld || !ld.enabled) set(ldModeEl, ldModeMetaEl, '', 'Off', 'detection is disabled');
-    else if (queuing) set(ldModeEl, ldModeMetaEl, 'online', 'Feeding worker', 'detected streams are queued for the worker automatically');
-    else set(ldModeEl, ldModeMetaEl, 'warn', 'Observe only', 'set liveDetect.queueIncoming: true to queue detected streams');
-
-    const events = notifyData ? (notifyData.events || []) : [];
-    const active = events.filter(e => e.enabled).length;
-    notifyStatCountEl.textContent = notifyData ? String(events.length) : '…';
-    notifyStatMetaEl.textContent = notifyData
-      ? `${active} active · ${events.length - active} paused · ${plural(notifyData.accounts || 0, 'account')} on the site`
-      : '…';
-
-    if (notifyData) {
-      if (notifyData.operatorFeed) set(notifyOperatorEl, notifyOperatorMetaEl, 'online', 'On', 'every detection is mirrored to detectWebhookUrl (default look, no pings)');
-      else set(notifyOperatorEl, notifyOperatorMetaEl, '', 'Off', 'set discord.detectWebhookUrl for your own copy of every detection');
-    }
-  }
-
-  function findEvent(id) {
-    return ((notifyData && notifyData.events) || []).find(e => String(e.id) === String(id));
-  }
-
-  function renderNotifyEvents() {
-    if (!notifyData) return;
-    const events = notifyData.events || [];
-    notifyCountEl.textContent = plural(events.length, 'event');
-    if (events.length === 0) {
-      notifyEventsBody.innerHTML = '<div class="empty">No notification events on this channel yet.<br>People create them on the live-transcript site, under their own account.</div>';
-      return;
-    }
-    notifyEventsBody.innerHTML = events.map(ev => {
-      // The server hands this page each webhook by name and masked URL only.
-      const hooks = (ev.webhooks || []).map(h => h.name ? `${h.name} (${h.url})` : h.url);
-      const trail = [
-        plural((ev.webhooks || []).length, 'webhook') + (hooks.length ? `: ${hooks.join(', ')}` : ''),
-        humanGap(ev.cooldownSeconds),
-        ev.sentCount ? `sent ${ev.sentCount}× · last ${timeAgo(ev.lastSentAt)}` : 'never sent',
-      ];
-      const err = ev.lastError
-        ? `<div class="row-meta row-error">last error ${escapeHtml(timeAgo(ev.lastErrorAt))}: ${escapeHtml(ev.lastError)}</div>`
-        : '';
-      return `
-        <div class="row ${ev.enabled ? '' : 'row-paused'}">
-          <div class="row-main">
-            <div class="row-title">
-              ${ev.enabled ? '<span class="pill active">Active</span>' : '<span class="pill past">Paused</span>'}
-              ${escapeHtml(ev.name)}
-              <span class="chips">${ev.triggers.map(triggerChip).join('')}</span>
-              <span class="chip">${escapeHtml(ev.owner || 'unknown owner')}</span>
-            </div>
-            <div class="row-meta wrap">${trail.map(escapeHtml).join(' · ')}</div>
-            ${err}
-          </div>
-          <div class="row-actions">
-            <button class="danger small" data-notify-delete="${ev.id}" title="Remove this event. Its owner's account is not touched.">Delete</button>
-          </div>
-        </div>`;
-    }).join('');
-    notifyEventsBody.querySelectorAll('button[data-notify-delete]').forEach(btn => {
-      btn.addEventListener('click', () => { const ev = findEvent(btn.dataset.notifyDelete); if (ev) onDeleteEvent(ev, btn); });
-    });
-  }
-
-  function renderNotifyLog() {
-    if (!notifyData) return;
-    const log = notifyData.log || [];
-    notifyLogCountEl.textContent = log.length ? `last ${log.length}` : 'nothing yet';
-    notifyLogClearBtn.disabled = !log.length;
-    if (!log.length) {
-      notifyLogBody.innerHTML = '<div class="empty">Nothing has been sent yet. Deliveries, suppressed pings and test sends show up here.</div>';
-      return;
-    }
-    notifyLogBody.innerHTML = log.map(e => {
-      const title = e.title || urlLabel(e.url) || e.broadcastId || '(untitled)';
-      const link = e.url
-        ? `<a href="${escapeHtml(e.url)}" target="_blank" rel="noopener">${escapeHtml(title)}</a>`
-        : escapeHtml(title);
-      const delivered = e.status === 'suppressed' ? '' : ` · ${e.delivered}/${e.webhooks} delivered`;
-      return `
-        <div class="row">
-          <div class="row-main">
-            <div class="row-title">${statusPill(e.status)} ${triggerChip(e.trigger)} <strong>${escapeHtml(e.eventName || '(unnamed)')}</strong>${e.owner ? ` <span class="chip">${escapeHtml(e.owner)}</span>` : ''} · ${link}</div>
-            <div class="row-meta wrap">${escapeHtml(timeAgo(e.sentAt))}${escapeHtml(delivered)}${e.detail ? ' · ' + escapeHtml(e.detail) : ''}</div>
-          </div>
-        </div>`;
-    }).join('');
-  }
-
-  function detectionMeta(d) {
-    const parts = [];
-    if (d.mechanism) parts.push(`via ${d.mechanism}`);
-    if (d.startedAt && d.detectedAt) {
-      const delay = d.detectedAt - d.startedAt;
-      parts.push(delay < 0 ? `${-delay}s before the reported start` : `detected ${humanDuration(delay)} after start`);
-    }
-    parts.push(d.endedAt ? `ended ${timeAgo(d.endedAt)}` : 'still live');
-    return parts.join(' · ');
-  }
-
-  function renderLiveDetect() {
-    const ld = lastInfo && lastInfo.liveDetect;
-    if (!ld || !ld.enabled) {
-      ldLegsBody.innerHTML = '<div class="empty">Live detection is disabled in the server config (liveDetect.enabled).</div>';
-      ldWatchBadge.textContent = 'disabled';
-    } else {
-      const legs = (ld.legs || []).slice().sort((a, b) => a.mechanism.localeCompare(b.mechanism));
-      const q = ld.quota || {};
-      const quota = q.unitBudget ? ` · YouTube quota ${q.unitsSpent || 0}/${q.unitBudget} units today${q.unitsBlocked ? ' (exhausted)' : ''}` : '';
-      ldWatchBadge.textContent = `watching ${plural(ld.watchlistSize || 0, 'video id')}${quota}`;
-      const dotFor = { ok: 'online', degraded: 'warn', down: 'offline', idle: '' };
-      const labelFor = { ok: 'OK', degraded: 'Quiet', down: 'Down', idle: 'Idle' };
-      ldLegsBody.innerHTML = legs.map(l => `
-        <div class="row">
-          <div class="row-main">
-            <div class="row-title"><span class="dot ${dotFor[l.state] || ''}"></span><span class="mono">${escapeHtml(l.mechanism)}</span><span class="leg-state">${escapeHtml(labelFor[l.state] || l.state)}</span></div>
-            <div class="row-meta">${escapeHtml(l.detail || (l.lastSuccess ? `last success ${timeAgo(l.lastSuccess)}` : ''))}${l.failures ? ` · ${plural(l.failures, 'consecutive failure')}` : ''}</div>
-          </div>
-        </div>`).join('') || '<div class="empty">No detection legs are running.</div>';
-    }
-    // The manual controls only make sense where a YouTube leg watches this
-    // channel; the server says so in info.liveDetectYouTube. Toggled, never
-    // re-rendered, so the input and the last result survive the refresh.
-    ldManual.style.display = (ld && ld.enabled && lastInfo.liveDetectYouTube) ? '' : 'none';
-
-    // Recent detections: live broadcasts from /info plus the non-live ledger.
-    const items = [];
-    for (const d of (lastInfo && lastInfo.detections) || []) {
-      items.push({ kind: 'live', platform: d.platform, title: d.title, url: d.url, id: d.broadcastId, at: d.detectedAt, meta: detectionMeta(d) });
-    }
-    for (const v of (notifyData && notifyData.videos) || []) {
-      const meta = v.kind === 'scheduled' && v.scheduledAt
-        ? `scheduled for ${formatAbsolute(v.scheduledAt)}`
-        : (v.publishedAt ? `published ${timeAgo(v.publishedAt)}` : '');
-      items.push({ kind: v.kind, platform: v.platform, title: v.title, url: v.url, id: v.videoId, at: v.detectedAt, meta });
-    }
-    items.sort((a, b) => b.at - a.at);
-    const shown = items.slice(0, 25);
-    ldDetectionsCount.textContent = shown.length ? `last ${shown.length}` : 'none yet';
-    ldDetectionsClearBtn.disabled = !shown.length;
-    ldDetectionsBody.innerHTML = shown.length ? shown.map(i => {
-      const label = escapeHtml(i.title || urlLabel(i.url) || i.id || '(untitled)');
-      const link = i.url ? `<a href="${escapeHtml(i.url)}" target="_blank" rel="noopener">${label}</a>` : label;
-      return `
-        <div class="row">
-          <div class="row-main">
-            <div class="row-title">${triggerChip(i.kind)} ${platformChip(i.platform)} ${link}</div>
-            <div class="row-meta">${escapeHtml(timeAgo(i.at))}${i.meta ? ' · ' + escapeHtml(i.meta) : ''}</div>
-          </div>
-        </div>`;
-    }).join('') : '<div class="empty">Nothing detected yet.</div>';
-  }
-
-  // A link needs text. A detection that has no title on record is shown by
-  // where it lives (twitch.tv/dokibird, youtube.com/watch?v=…) rather than
-  // by a bare platform id or a made-up "(untitled)".
-  function urlLabel(u) {
-    return String(u || '').replace(/^https?:\/\/(www\.)?/, '');
-  }
-
-  // --- Moderation ---
-  async function onDeleteEvent(ev, btn) {
-    const result = await confirmAction({
-      title: 'Delete this notification event?',
-      message: `“${ev.name}” belongs to ${ev.owner || 'an unknown account'}. It will be removed and stop posting to its ${plural((ev.webhooks || []).length, 'webhook')}. The account itself is not touched, and neither are the webhooks in Discord.\n\nThis cannot be undone.`,
-      okLabel: 'Delete',
-    });
-    if (!result.ok) return;
-    await withButton(btn, async () => {
-      await api('DELETE', `/notifications/${encodeURIComponent(ev.id)}`);
-      toast(`Deleted “${ev.name}”`, 'success');
-      await refreshNotifications();
-    });
-  }
-
-  // --- Clearing the recent lists ---
-  notifyLogClearBtn.addEventListener('click', async () => {
-    const result = await confirmAction({
-      title: 'Clear recent deliveries?',
-      message: 'Empties this list for every account. It is only a record of what happened - nothing about future announcements changes.',
-      okLabel: 'Clear',
-    });
-    if (!result.ok) return;
-    await withButton(notifyLogClearBtn, async () => {
-      await api('DELETE', '/notifications/log');
-      toast('Recent deliveries cleared', 'success');
-      await refreshNotifications();
-    });
-  });
-
-  ldDetectionsClearBtn.addEventListener('click', async () => {
-    const result = await confirmAction({
-      title: 'Clear recent detections?',
-      message: 'Removes finished detections from this list. Streams that are still live, streams that ended in the last hour, and videos noticed in the last 6 hours are kept: those entries are what stop the same stream or video from being announced twice.',
-      okLabel: 'Clear',
-    });
-    if (!result.ok) return;
-    await withButton(ldDetectionsClearBtn, async () => {
-      await api('DELETE', '/notifications/detections');
-      toast('Recent detections cleared', 'success');
-      await refresh();
-    });
-  });
-
-  // --- Manual YouTube detection ---
-  // For a stream that is live but was not detected. "Check video" looks one
-  // video up and has detection watch it (clearing anything that hid it);
-  // "Run discovery now" reads every channel's playlists without waiting for
-  // the next scheduled pass. Results and refusals are shown under the form
-  // rather than only as a toast, because they are what the operator reads
-  // next: whether the video was hidden, whether it is members-only, when to
-  // try again.
-
-  // The endpoints answer refusals as JSON ({error, retryAfterSeconds}); api()
-  // hands that back as "429 Too Many Requests: {...}".
-  function manualErrorText(e) {
-    let msg = friendlyError(e);
-    try {
-      const body = JSON.parse(msg);
-      if (body && body.error) msg = body.error;
-    } catch (_) { /* plain text - shown as is */ }
-    return msg;
-  }
-  function showManualError(e) {
-    ldManualResult.innerHTML = `<div class="form-error">${escapeHtml(manualErrorText(e))}</div>`;
-  }
-  // Runs one manual request: the button is disabled while it runs, and auth
-  // failures are left to api(), which already re-shows the login.
-  function runManual(btn, fn) {
-    return withButton(btn, async () => {
-      try {
-        await fn();
-      } catch (e) {
-        if (e.message === 'forbidden' || e.message === 'not-authenticated') throw e;
-        showManualError(e);
-      }
-    });
-  }
-
-  function renderCheckResult(c) {
-    const pill = c.state === 'live' ? '<span class="pill live">Live</span>'
-      : c.state === 'upcoming' ? '<span class="pill warning">Upcoming</span>'
-      : `<span class="pill past">${c.state === 'ended' ? 'Ended' : 'Unknown'}</span>`;
-    const chips = [];
-    if (c.membersOnly) chips.push('<span class="chip">members-only</span>');
-    // Not read means not known: the channel has no members-only playlist,
-    // is backed off from not having one, or the read failed. The video is
-    // then treated as public, so a members-only stream would be queued for a
-    // worker that refuses it - worth saying rather than implying "public".
-    else if (!c.membersOnlyChecked) chips.push('<span class="chip" title="The members-only playlist of this channel was not read (it has none, detection is waiting before asking again, or the read failed), so the video is treated as public.">members-only not checked</span>');
-    if (c.unretired) chips.push('<span class="chip trig-scheduled" title="Detection had put this video in its negative cache although it had not ended, so discovery was skipping it. The check cleared that.">was hidden from discovery</span>');
-    chips.push(`<span class="chip">${c.wasTracked ? 'already tracked' : 'now tracked'}</span>`);
-    const meta = [];
-    if (c.actualStart) meta.push(`started ${formatAbsolute(c.actualStart)} (${timeAgo(c.actualStart)})`);
-    else if (c.scheduledStart) meta.push(`scheduled for ${formatAbsolute(c.scheduledStart)}`);
-    const next = {
-      live: 'Detection polls it within seconds, then records and announces it like any detection - it shows under Recent detections. If it started over ten minutes ago, the operator feed flags it as late.',
-      upcoming: 'Detection is watching it now and will catch the go-live.',
-      ended: 'It has already ended, so there is nothing left to detect.',
-    }[c.state] || 'YouTube did not say what state it is in; detection will keep polling it.';
-    meta.push(`${plural(c.checksRemaining || 0, 'check')} left today`);
-    const label = escapeHtml(c.title || urlLabel(c.url) || c.videoId);
-    ldManualResult.innerHTML = `
-      <div class="row">
-        <div class="row-main">
-          <div class="row-title">${pill} <a href="${escapeHtml(c.url)}" target="_blank" rel="noopener">${label}</a> <span class="chips">${chips.join('')}</span></div>
-          <div class="row-meta wrap">${escapeHtml(next)}</div>
-          <div class="row-meta wrap">${meta.map(escapeHtml).join(' · ')}</div>
-        </div>
-      </div>`;
-  }
-
-  // Returns whether every playlist read succeeded, so the caller does not
-  // toast success for a pass that could not read anything - "found nothing
-  // new" from a pass whose reads all failed is not news, it is the outage.
-  function renderDiscoverResult(s) {
-    const found = (s.found || []).concat(s.foundMembersOnly || []);
-    const clean = !s.failures && !s.budgetRefused && !s.timedOut;
-    let title;
-    if (found.length) {
-      title = `Discovery found ${plural(found.length, 'new video')} on this channel`;
-    } else if (!s.playlistsRead && !clean) {
-      title = 'Discovery could not read any playlist';
-    } else {
-      title = clean ? 'Discovery found nothing new on this channel' : 'Discovery found nothing new, but not every playlist was read';
-    }
-    const ids = found.map(id => `<span class="chip mono">${escapeHtml(id)}</span>`).join('');
-    const meta = [
-      `${plural(s.channels || 0, 'channel')} scanned`,
-      `${plural(s.playlistsRead || 0, 'playlist')} read`,
-      `${plural(s.unitsSpent || 0, 'quota unit')}`,
-    ];
-    if (s.foundOtherChannels) meta.push(`${plural(s.foundOtherChannels, 'new video')} on other channels`);
-    if (s.failures) meta.push(`${plural(s.failures, 'read')} failed - see the legs above`);
-    if (s.budgetRefused) meta.push('stopped early: the unit budget is spent');
-    if (s.timedOut) meta.push('stopped early: the pass ran out of time');
-    ldManualResult.innerHTML = `
-      <div class="row">
-        <div class="row-main">
-          <div class="row-title">${escapeHtml(title)} ${ids ? `<span class="chips">${ids}</span>` : ''}</div>
-          <div class="row-meta wrap">${meta.map(escapeHtml).join(' · ')}</div>
-        </div>
-      </div>`;
-    return clean;
-  }
-
-  ldCheckForm.addEventListener('submit', (e) => {
-    e.preventDefault();
-    const url = ldCheckInput.value.trim();
-    if (!url) return;
-    runManual(ldCheckBtn, async () => {
-      const c = await api('POST', '/livedetect/check', { url });
-      renderCheckResult(c);
-      toast(c.state === 'live' ? 'Video checked - detection is polling it now' : 'Video checked', 'success');
-      await refresh();
-    });
-  });
-
-  ldDiscoverBtn.addEventListener('click', async () => {
-    const result = await confirmAction({
-      title: 'Run discovery now?',
-      message: 'Reads every YouTube channel\'s uploads and members-only playlists now instead of at the next scheduled pass - up to two quota units per channel. Allowed once a minute, and 6 times per channel per quota day.',
-      okLabel: 'Run discovery',
-      danger: false,
-    });
-    if (!result.ok) return;
-    await runManual(ldDiscoverBtn, async () => {
-      const s = await api('POST', '/livedetect/discover');
-      if (renderDiscoverResult(s)) {
-        toast('Discovery pass complete', 'success');
-      } else {
-        toast('Discovery pass ran, but not every playlist could be read', 'error');
-      }
-      await refresh();
-    });
-  });
-
-  // ---------- Init ----------
-  if (!getKey()) {
-    showAuthModal();
-  } else {
-    refresh();
-  }
-
-  setInterval(() => {
-    if (document.hidden) return;
-    if (inFlight > 0) return;
-    refresh();
-  }, REFRESH_MS);
-
-  // Re-render from cached data so relative labels ("last seen 30s ago") keep
-  // ticking between refreshes.
-  setInterval(() => {
-    if (!document.hidden && lastInfo) render(lastInfo);
-  }, 10000);
-
-  document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) refresh();
-  });
-
-  // ---------- Live updates ----------
-  // Long poll /admin/poll: the server answers with its change counter as soon
-  // as something this page displays changes (incoming queue, restart flag,
-  // stream state), or 204 after ~25s of nothing. Each answer triggers a
-  // normal /info refresh - the poll only says when, never what.
+  // GET /admin/poll answers as soon as something on this page changes, or with
+  // 204 after about 25 seconds. It only says when to fetch, never what changed.
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  let pollCounter = -1;
-  async function pollLoop() {
+  (async () => {
+    let counter = -1;
     for (;;) {
-      if (document.hidden || !getKey()) { await sleep(1000); continue; }
+      if (document.hidden || !session.key()) { await sleep(1000); continue; }
       try {
-        const res = await fetch(`${apiBase}/admin/poll?since=${pollCounter}&wait=25`, {
-          headers: { 'X-Admin-Key': getKey() },
-        });
-        if (res.status === 200) {
-          pollCounter = (await res.json()).counter;
-          await refresh();
-        } else if (res.status !== 204) {
-          // Bad key or transient server error: back off. Auth handling (the
-          // modal and status pill) is owned by the refresh()/api() path.
-          await sleep(5000);
-        }
-      } catch (e) {
+        const res = await fetch(`${base}/admin/poll?since=${counter}&wait=25`, { headers: { 'X-Admin-Key': session.key() } });
+        if (res.status === 200) { counter = (await res.json()).counter; await refresh(); } else if (res.status !== 204) await sleep(5000);
+      } catch {
+        await refresh(); // says that the server is gone
         await sleep(5000);
       }
     }
-  }
-  pollLoop();
+  })();
 })();
 </script>
 </body>

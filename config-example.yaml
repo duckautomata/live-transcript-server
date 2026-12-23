@@ -73,6 +73,16 @@ clips:
   # 2; on a single-core box, 1 keeps clipping from ever taking the whole CPU.
   maxConcurrent: 2
 
+# Workers that share channels. The server gives each channel to one worker and
+# keeps the others as backups: see "Worker Assignment" in the README.
+workers:
+  # How long a worker has to produce a live stream's first line before the next
+  # worker gets a turn. After the first line a stream never changes worker. Leave
+  # room for the slowest healthy start: noticing the stream, opening it, loading
+  # the model and transcribing the first chunk. 0 or omitted uses the default of
+  # 180; the minimum is 30.
+  startTimeoutSeconds: 180
+
 channels:
   # List of keys the server will work with. The names admin, auth, status,
   # events, livedetect, metrics, health and version are reserved for the
@@ -88,6 +98,10 @@ channels:
   #   a mediaType "none" stream younger than 7 days.
   # adminKey gates the per-channel admin UI (/{name}/ui) and admin endpoints
   # (/{name}/admin/*). Leave empty to disable admin operations for the channel.
+  # preferredWorker is the worker (its own configured name) that has the channel
+  # whenever it can take it. Any other worker that lists the channel is a backup.
+  # Empty leaves the channel on whichever worker has it. The admin pages can
+  # override it without a restart.
   # membersName is for the admin page membership key management. omit/empty -> no members
   # displayName is the human-readable name used in Discord notifications
   # (defaults to name). twitchLogin is the Twitch login used to build stream
@@ -113,6 +127,7 @@ channels:
   - name: key1
     numPastStreams: 5
     adminKey: ""
+    preferredWorker: ""
     membersName: ""
     displayName: ""
     twitchLogin: ""

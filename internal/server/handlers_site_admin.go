@@ -187,17 +187,7 @@ func containsString(list []string, s string) bool {
 
 // siteAdminUIHandler serves the page; the key is asked for by the page.
 func (app *App) siteAdminUIHandler(w http.ResponseWriter, r *http.Request) {
-	data, err := adminUIFS.ReadFile("admin_site_ui.html")
-	if err != nil {
-		http.Error(w, "Failed to load the site admin page", http.StatusInternalServerError)
-		slog.Error("failed to read site admin UI", "func", "siteAdminUIHandler", "err", err)
-		return
-	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	if _, err := w.Write(data); err != nil {
-		slog.Error("failed to write site admin UI", "func", "siteAdminUIHandler", "err", err)
-	}
+	serveAdminPage(w, siteAdminPage)
 }
 
 func (app *App) getSiteOverviewHandler(w http.ResponseWriter, r *http.Request) {

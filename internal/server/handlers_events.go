@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"live-transcript-server/internal/model"
 	"live-transcript-server/internal/notify"
 )
 
@@ -19,7 +20,7 @@ const (
 )
 
 // WorkerEventsResponse is returned by GET /events. Events maps a channel key
-// to the names of its pending signals ("incoming", "restart"). Cursor is a
+// to the names of its pending signals ("incoming", "restart", "assignment"). Cursor is a
 // high-water mark the worker echoes back via ?since= on its next poll.
 type WorkerEventsResponse struct {
 	Cursor int64               `json:"cursor"`
@@ -43,24 +44,53 @@ type AdminPollResponse struct {
 // until their stream ends, so reporting "queue non-empty" would turn the long
 // poll into a hot loop for the whole stream. Instead the flag fires when a
 // URL's received_at is newer than the worker's cursor, and the cursor
-// advances past it in the same response. received_at has second granularity,
-// so a URL queued in the same second the cursor last advanced can be missed;
-// the worker's fallback /incoming refresh covers that case.
-func (app *App) collectWorkerEvents(ctx context.Context, keys []string, since int64) (WorkerEventsResponse, error) {
+// advances past it. received_at has second granularity, so the cursor never
+// advances into the second that is still running: another signal could follow
+// in it, and would be missed. A signal answered in the second it was posted is
+// therefore reported once more on the next poll, which costs a worker one more
+// look at a queue it has already read.
+//
+// Both are only for the worker that has the channel. Being given one counts as
+// everything in its queue being new, so a backup starts on a stream the moment
+// it is handed over.
+//
+// "assignment" goes to a named worker when a channel it listed changes hands,
+// to or from it: GET /{channel}/incoming says which. It is edge-triggered on
+// the time of the change, the same way.
+func (app *App) collectWorkerEvents(ctx context.Context, worker string, keys []string, since int64) (WorkerEventsResponse, error) {
 	resp := WorkerEventsResponse{Cursor: since, Events: make(map[string][]string)}
+	advance := func(to int64) {
+		resp.Cursor = max(resp.Cursor, min(to, app.unixNow()-1))
+	}
 	for _, key := range keys {
 		var flags []string
+
+		assignment, err := app.Store.GetAssignment(ctx, key)
+		if err != nil {
+			return resp, err
+		}
+		if worker != model.DefaultWorkerID && assignment.AssignedAt > since {
+			flags = append(flags, "assignment")
+			advance(assignment.AssignedAt)
+		}
+		if assignment.WorkerID != "" && assignment.WorkerID != worker {
+			if len(flags) > 0 {
+				resp.Events[key] = flags
+			}
+			continue
+		}
 
 		latest, err := app.Store.GetLatestIncomingTime(ctx, key)
 		if err != nil {
 			return resp, err
 		}
+		if latest > 0 {
+			latest = max(latest, assignment.AssignedAt)
+		}
 		if latest > since {
 			flags = append(flags, "incoming")
 		}
-		if latest > resp.Cursor {
-			resp.Cursor = latest
-		}
+		advance(latest)
 
 		requestedAt, err := app.Store.GetRestartRequest(ctx, key)
 		if err != nil {
@@ -151,7 +181,7 @@ func (app *App) getEventsHandler(w http.ResponseWriter, r *http.Request) {
 	var resp WorkerEventsResponse
 	var collectErr error
 	outcome := app.Notifier.Wait(r.Context(), deadline, func() bool {
-		resp, collectErr = app.collectWorkerEvents(r.Context(), keys, since)
+		resp, collectErr = app.collectWorkerEvents(r.Context(), workerID(r), keys, since)
 		// An error ends the poll immediately so we can answer with a 500.
 		return collectErr != nil || len(resp.Events) > 0
 	})

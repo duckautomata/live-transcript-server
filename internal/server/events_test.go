@@ -78,6 +78,9 @@ func TestEvents_IncomingEdgeTriggered(t *testing.T) {
 		t.Fatalf("failed to queue incoming url: %d %s", rr.Code, rr.Body.String())
 	}
 
+	// The cursor only advances past a second that is over.
+	app.unixNow = func() int64 { return time.Now().Unix() + 1 }
+
 	// Reported once...
 	code, resp := pollEvents(t, mux, app.ApiKey, key, 0, 0)
 	if code != http.StatusOK {

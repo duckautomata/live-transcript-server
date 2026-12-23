@@ -41,7 +41,10 @@ func (app *App) syncHandler(w http.ResponseWriter, r *http.Request, cs *ChannelS
 	uploadTime := time.Since(uploadStartTime).Milliseconds()
 	processStartTime := time.Now()
 
-	if err := app.applyWorkerSync(r.Context(), cs, &data, uploadTime); err != nil {
+	if err := app.applyWorkerSync(r.Context(), cs, workerID(r), &data, uploadTime); err != nil {
+		if app.refuseWorker(w, cs, "sync", err) {
+			return
+		}
 		http.Error(w, "Database error", http.StatusInternalServerError)
 		app.report500(r, err, "failed to apply worker sync", "key", cs.Key, "func", "syncHandler")
 		return
@@ -60,9 +63,22 @@ func (app *App) syncHandler(w http.ResponseWriter, r *http.Request, cs *ChannelS
 
 // applyWorkerSync stores the worker's full state - the stream and its whole
 // transcript - and tells viewers, in feed order (see channelFeed).
-func (app *App) applyWorkerSync(ctx context.Context, cs *ChannelState, data *model.WorkerData, uploadTime int64) error {
+func (app *App) applyWorkerSync(ctx context.Context, cs *ChannelState, worker string, data *model.WorkerData, uploadTime int64) error {
 	cs.lockFeed()
 	defer cs.unlockFeed()
+
+	cs.assignMu.Lock()
+	defer cs.assignMu.Unlock()
+	capture, holder, err := app.checkWorkerLocked(ctx, cs, worker, data.StreamID)
+	if err != nil {
+		return err
+	}
+	if holder != worker {
+		// A stream it captured, on a channel that has since moved on: its
+		// transcript is still its to correct, but it cannot be the channel's
+		// live stream again.
+		data.IsLive = false
+	}
 
 	stream := &model.Stream{
 		ChannelID:   cs.Key,
@@ -123,6 +139,9 @@ func (app *App) applyWorkerSync(ctx context.Context, cs *ChannelState, data *mod
 	if err := app.Store.ReplaceTranscript(ctx, cs.Key, data.StreamID, data.Transcript); err != nil {
 		return fmt.Errorf("replace transcript: %w", err)
 	}
+	if len(data.Transcript) > 0 {
+		app.noteFirstLine(ctx, cs, worker, data.StreamID, capture)
+	}
 	app.bumpAdminChange(cs.Key)
 
 	if existing == nil {
@@ -177,7 +196,10 @@ func (app *App) lineHandler(w http.ResponseWriter, r *http.Request, cs *ChannelS
 	// Force MediaAvailable to false for new lines
 	data.MediaAvailable = false
 
-	err := app.appendLine(r.Context(), cs, streamID, uploadTime, &data)
+	err := app.appendLine(r.Context(), cs, workerID(r), streamID, uploadTime, &data)
+	if app.refuseWorker(w, cs, "line", err) {
+		return
+	}
 	if errors.Is(err, store.ErrNotFound) {
 		// No such stream: its activation never landed, or the stream was
 		// deleted. 409 rather than 404 because both workers answer a 409 by
@@ -209,8 +231,9 @@ func (app *App) lineHandler(w http.ResponseWriter, r *http.Request, cs *ChannelS
 }
 
 // appendLine commits the next transcript line and broadcasts it, in feed
-// order (see channelFeed). Errors are InsertNextLine's.
-func (app *App) appendLine(ctx context.Context, cs *ChannelState, streamID string, uploadTime int64, line *model.Line) error {
+// order (see channelFeed). Errors are InsertNextLine's, or a
+// *notAssignedError when the stream is not the worker's.
+func (app *App) appendLine(ctx context.Context, cs *ChannelState, worker, streamID string, uploadTime int64, line *model.Line) error {
 	// The wait is how long the line sat behind another write or a viewer's
 	// sync build - the cost of keeping the two in order.
 	waitStart := time.Now()
@@ -219,7 +242,7 @@ func (app *App) appendLine(ctx context.Context, cs *ChannelState, streamID strin
 	metrics.RequestProcessingDuration.WithLabelValues("lineHandler", "feed_wait", cs.Key).Observe(time.Since(waitStart).Seconds())
 
 	dbInsertStart := time.Now()
-	if err := app.Store.InsertNextLine(ctx, cs.Key, streamID, *line); err != nil {
+	if err := app.insertLineAs(ctx, cs, worker, streamID, line); err != nil {
 		return err
 	}
 	metrics.RequestProcessingDuration.WithLabelValues("lineHandler", "db_insert", cs.Key).Observe(time.Since(dbInsertStart).Seconds())
@@ -227,6 +250,23 @@ func (app *App) appendLine(ctx context.Context, cs *ChannelState, streamID strin
 	broadcastStart := time.Now()
 	app.broadcastNewLine(ctx, cs, streamID, uploadTime, line)
 	metrics.RequestProcessingDuration.WithLabelValues("lineHandler", "broadcast", cs.Key).Observe(time.Since(broadcastStart).Seconds())
+	return nil
+}
+
+// insertLineAs stores a worker's line. Checking the worker, storing the line
+// and making the stream its own happen under one lock, so a stream cannot be
+// given to another worker between the check and its first line.
+func (app *App) insertLineAs(ctx context.Context, cs *ChannelState, worker, streamID string, line *model.Line) error {
+	cs.assignMu.Lock()
+	defer cs.assignMu.Unlock()
+	capture, _, err := app.checkWorkerLocked(ctx, cs, worker, streamID)
+	if err != nil {
+		return err
+	}
+	if err := app.Store.InsertNextLine(ctx, cs.Key, streamID, *line); err != nil {
+		return err
+	}
+	app.noteFirstLine(ctx, cs, worker, streamID, capture)
 	return nil
 }
 
@@ -320,6 +360,14 @@ func (app *App) mediaHandler(w http.ResponseWriter, r *http.Request, cs *Channel
 	if !exists {
 		http.Error(w, "Stream not found", http.StatusNotFound)
 		slog.Warn("stream does not exist", "key", cs.Key, "func", "mediaHandler", "streamID", streamID)
+		return
+	}
+	if _, _, err := app.checkWorker(r.Context(), cs, workerID(r), streamID); err != nil {
+		if app.refuseWorker(w, cs, "media", err) {
+			return
+		}
+		http.Error(w, "Database error", http.StatusInternalServerError)
+		app.report500(r, err, "failed to check the stream's worker", "key", cs.Key, "func", "mediaHandler")
 		return
 	}
 
@@ -480,7 +528,19 @@ func (app *App) activateHandler(w http.ResponseWriter, r *http.Request, cs *Chan
 	}
 	finalStartTimeStr := strconv.FormatInt(startTimeUnix, 10)
 
-	activated, err := app.activateStream(r.Context(), cs, streamID, title, finalStartTimeStr, mediaType)
+	worker := workerID(r)
+	_, holder, err := app.checkWorker(r.Context(), cs, worker, streamID)
+	if err == nil && holder != worker {
+		// Its own stream, but the channel is on another worker by now.
+		err = &notAssignedError{key: cs.Key, worker: worker, holder: holder}
+	}
+	if app.refuseWorker(w, cs, "activate", err) {
+		return
+	}
+	activated := false
+	if err == nil {
+		activated, err = app.activateStream(r.Context(), cs, streamID, title, finalStartTimeStr, mediaType)
+	}
 	if err != nil {
 		// 5xx, never 208: both workers take 208 as "activated" and start
 		// capturing. The cloud worker retries a 5xx; the reference worker
@@ -489,6 +549,11 @@ func (app *App) activateHandler(w http.ResponseWriter, r *http.Request, cs *Chan
 		http.Error(w, "Database error", http.StatusInternalServerError)
 		app.report500(r, err, "failed to activate stream", "key", cs.Key, "func", "activateHandler", "streamID", streamID)
 		return
+	}
+
+	// Start the clock on its first line.
+	if err := app.updateAssignment(r.Context(), cs, noAction); err != nil {
+		slog.Error("failed to update the channel's worker", "key", cs.Key, "func", "activateHandler", "err", err)
 	}
 
 	// activateStream keeps lt_activated_streams_per_key in step with the
@@ -514,7 +579,18 @@ func (app *App) deactivateHandler(w http.ResponseWriter, r *http.Request, cs *Ch
 		return
 	}
 
-	deactivated, err := app.deactivateStream(r.Context(), cs, streamID)
+	_, _, err := app.checkWorker(r.Context(), cs, workerID(r), streamID)
+	var notAssigned *notAssignedError
+	deactivated := false
+	switch {
+	case errors.As(err, &notAssigned):
+		// A worker stopping work on a stream it lost. Another has it, so
+		// there is nothing to end, and nothing for this one to retry.
+		slog.Info("ignored a deactivate from another worker", "key", cs.Key, "func", "deactivateHandler", "streamID", streamID, "worker", notAssigned.worker, "holder", notAssigned.holder)
+		err = nil
+	case err == nil:
+		deactivated, err = app.deactivateStream(r.Context(), cs, streamID)
+	}
 	if err != nil {
 		// 5xx, never 208, so the cloud worker keeps the deactivate pending
 		// and retries it rather than leaving the stream live here.
@@ -534,7 +610,8 @@ func (app *App) deactivateHandler(w http.ResponseWriter, r *http.Request, cs *Ch
 	}
 }
 
-// workerStatusHandler records the worker's heartbeat for each channel it runs.
+// workerStatusHandler records the worker's heartbeat, and answers with which
+// of the channels it listed are its to run.
 func (app *App) workerStatusHandler(w http.ResponseWriter, r *http.Request) {
 	var req model.WorkerStatusRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -542,14 +619,54 @@ func (app *App) workerStatusHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	lastSeen := time.Now().Unix()
+	ctx := r.Context()
+	worker := workerID(r)
+	lastSeen := app.unixNow()
+	// Cookies first: a report older than the worker's last heartbeat is taken
+	// as one it no longer makes (GetChannelWorkers).
+	app.recordCookieStatus(ctx, worker, req.CookieState, req.CookieReason, lastSeen)
+
+	var keys []string
 	for _, key := range req.Keys {
-		if err := app.Store.UpsertWorkerStatus(r.Context(), key, req.Version, req.BuildTime, lastSeen); err != nil {
+		if _, ok := app.Channels[key]; ok {
+			keys = append(keys, key)
+			metrics.InitChannelWorker(key, worker)
+		}
+	}
+	info := model.Worker{ID: worker, Version: req.Version, BuildTime: req.BuildTime, LastSeen: lastSeen, Problem: startReason(req.Problem)}
+	// Workers without a name share one, so the channels one of them lists say
+	// nothing about the others'.
+	if err := app.Store.RecordWorkerHeartbeat(ctx, info, keys, worker != model.DefaultWorkerID); err != nil {
+		http.Error(w, "Database error", http.StatusInternalServerError)
+		app.report500(r, err, "failed to record worker heartbeat", "func", "workerStatusHandler", "worker", worker)
+		return
+	}
+
+	resp := model.WorkerStatusResponse{Worker: worker, Channels: make(map[string]model.WorkerChannelStatus, len(keys))}
+	for _, key := range req.Keys {
+		mine := true
+		if cs, ok := app.Channels[key]; ok {
+			if err := app.updateAssignment(ctx, cs, noAction); err != nil {
+				slog.Error("failed to update the channel's worker", "key", key, "func", "workerStatusHandler", "err", err)
+			}
+			holder, err := app.channelHolder(ctx, cs, worker)
+			if err != nil {
+				// Left out of the answer, the worker carries on as it was.
+				slog.Error("failed to get the channel's worker", "key", key, "func", "workerStatusHandler", "err", err)
+				continue
+			}
+			resp.Channels[key] = model.WorkerChannelStatus{Assigned: holder == worker}
+			// While nobody has the channel, any worker of it counts.
+			mine = holder == worker || holder == ""
+		}
+		if !mine {
+			continue
+		}
+		if err := app.Store.UpsertWorkerStatus(ctx, key, req.Version, req.BuildTime, lastSeen); err != nil {
 			slog.Error("failed to upsert worker status", "key", key, "err", err)
 		}
 	}
-	app.recordCookieStatus(r.Context(), req.CookieState, req.CookieReason, lastSeen)
-	w.WriteHeader(http.StatusOK)
+	writeJSON(w, resp)
 }
 
 // recordCookieStatus stores the worker's YouTube cookie health and alerts the
@@ -563,12 +680,12 @@ func (app *App) workerStatusHandler(w http.ResponseWriter, r *http.Request) {
 // with cookies disabled) leaves the stored state untouched: absence of a
 // report is not evidence of a problem, and the worker-offline sweep already
 // covers a worker that has gone silent.
-func (app *App) recordCookieStatus(ctx context.Context, state, reason string, now int64) {
+func (app *App) recordCookieStatus(ctx context.Context, worker, state, reason string, now int64) {
 	if state == "" || state == model.CookieStateNA {
 		return
 	}
 
-	previous, err := app.Store.GetCookieStatus(ctx, store.DefaultWorkerID)
+	previous, err := app.Store.GetCookieStatus(ctx, worker)
 	if err != nil {
 		slog.Error("failed to read cookie status", "func", "recordCookieStatus", "err", err)
 		return
@@ -576,7 +693,7 @@ func (app *App) recordCookieStatus(ctx context.Context, state, reason string, no
 
 	degraded := model.CookieDegraded(state)
 	next := model.CookieStatus{
-		WorkerID:  store.DefaultWorkerID,
+		WorkerID:  worker,
 		State:     state,
 		Reason:    reason,
 		Since:     now,
@@ -594,19 +711,28 @@ func (app *App) recordCookieStatus(ctx context.Context, state, reason string, no
 	switch {
 	case degraded && !next.Alerted:
 		slog.Error("worker youtube cookies are not authenticating",
-			"func", "recordCookieStatus", "state", state, "reason", reason)
-		app.Discord.NotifyCookiesInvalid(state, reason, next.Since)
+			"func", "recordCookieStatus", "worker", worker, "state", state, "reason", reason)
+		app.Discord.NotifyCookiesInvalid(cookieWorkerName(worker), state, reason, next.Since)
 		next.Alerted = true
 	case !degraded && next.Alerted:
 		slog.Info("worker youtube cookies are authenticating again",
-			"func", "recordCookieStatus", "state", state)
-		app.Discord.NotifyCookiesRecovered(time.Duration(now-next.Since) * time.Second)
+			"func", "recordCookieStatus", "worker", worker, "state", state)
+		app.Discord.NotifyCookiesRecovered(cookieWorkerName(worker), time.Duration(now-next.Since)*time.Second)
 		next.Alerted = false
 	}
 
 	if err := app.Store.UpsertCookieStatus(ctx, next); err != nil {
 		slog.Error("failed to upsert cookie status", "func", "recordCookieStatus", "err", err)
 	}
+}
+
+// cookieWorkerName is how a cookie alert names the worker: not at all for one
+// that does not name itself.
+func cookieWorkerName(worker string) string {
+	if worker == model.DefaultWorkerID {
+		return ""
+	}
+	return worker
 }
 
 func (app *App) statuscheckHandler(w http.ResponseWriter, r *http.Request, cs *ChannelState) {
@@ -617,6 +743,10 @@ func (app *App) statuscheckHandler(w http.ResponseWriter, r *http.Request, cs *C
 // IncomingStreamsResponse is returned by GET /{channel}/incoming.
 type IncomingStreamsResponse struct {
 	URLs []string `json:"urls"`
+	// Assigned is whether the channel is the asking worker's. When it is not,
+	// URLs is empty: there is nothing here for it to do. Only a worker that
+	// names itself is told; one that does not is from before it could ask.
+	Assigned *bool `json:"assigned,omitempty"`
 }
 
 // getIncomingHandler returns the queued Pingcord URLs for a channel without
@@ -629,15 +759,28 @@ func (app *App) getIncomingHandler(w http.ResponseWriter, r *http.Request, cs *C
 		app.report500(r, err, "failed to get incoming streams", "key", cs.Key, "func", "getIncomingHandler")
 		return
 	}
-	if urls == nil {
+	holder, err := app.channelHolder(r.Context(), cs, workerID(r))
+	if err != nil {
+		http.Error(w, "Database error", http.StatusInternalServerError)
+		app.report500(r, err, "failed to get the channel's worker", "key", cs.Key, "func", "getIncomingHandler")
+		return
+	}
+	assigned := holder == workerID(r)
+	if urls == nil || !assigned {
 		urls = []string{}
 	}
-	writeJSON(w, IncomingStreamsResponse{URLs: urls})
+	resp := IncomingStreamsResponse{URLs: urls}
+	if workerID(r) != model.DefaultWorkerID {
+		resp.Assigned = &assigned
+	}
+	writeJSON(w, resp)
 }
 
 // deleteIncomingHandler removes a single URL from the incoming queue. The URL
 // is read from the `url` query parameter so the client doesn't need a JSON
-// body. Returns 204 on success, 404 if the URL was not queued.
+// body. Returns 204 on success, 404 if the URL was not queued. A live stream
+// the worker gives up on is kept for a backup, and is a success too (see
+// dropIncoming).
 func (app *App) deleteIncomingHandler(w http.ResponseWriter, r *http.Request, cs *ChannelState) {
 	url := r.URL.Query().Get("url")
 	if url == "" {
@@ -645,17 +788,19 @@ func (app *App) deleteIncomingHandler(w http.ResponseWriter, r *http.Request, cs
 		return
 	}
 
-	rowsAffected, err := app.Store.DeleteIncomingStream(r.Context(), cs.Key, url)
+	removed, err := app.dropIncoming(r.Context(), cs, workerID(r), url)
+	if app.refuseWorker(w, cs, "incoming", err) {
+		return
+	}
 	if err != nil {
 		http.Error(w, "Database error", http.StatusInternalServerError)
 		app.report500(r, err, "failed to delete incoming stream", "key", cs.Key, "func", "deleteIncomingHandler", "url", url)
 		return
 	}
-	if rowsAffected == 0 {
+	if !removed {
 		http.Error(w, "URL not queued", http.StatusNotFound)
 		return
 	}
-	app.bumpAdminChange(cs.Key)
 
 	slog.Info("incoming stream removed", "key", cs.Key, "func", "deleteIncomingHandler", "url", url)
 	w.WriteHeader(http.StatusNoContent)
@@ -672,25 +817,34 @@ type RestartStatusResponse struct {
 // DELETE /{channel}/restart to acknowledge.
 func (app *App) postRestartHandler(w http.ResponseWriter, r *http.Request, cs *ChannelState) {
 	now := time.Now().Unix()
-	if err := app.Store.UpsertRestartRequest(r.Context(), cs.Key, now); err != nil {
+	if err := app.requestRestart(r.Context(), cs, now); err != nil {
 		http.Error(w, "Database error", http.StatusInternalServerError)
-		app.report500(r, err, "failed to upsert restart request", "key", cs.Key, "func", "postRestartHandler")
+		app.report500(r, err, "failed to request a restart", "key", cs.Key, "func", "postRestartHandler")
 		return
 	}
-	app.bumpAdminChange(cs.Key)
 
 	slog.Info("worker restart requested", "key", cs.Key, "func", "postRestartHandler", "requestedAt", now)
 	w.WriteHeader(http.StatusNoContent)
 }
 
 // getRestartHandler returns whether a restart is pending for the channel.
-// Idempotent and side-effect free.
+// Idempotent and side-effect free. A restart is for the worker that has the
+// channel, so to any other there is none pending.
 func (app *App) getRestartHandler(w http.ResponseWriter, r *http.Request, cs *ChannelState) {
 	requestedAt, err := app.Store.GetRestartRequest(r.Context(), cs.Key)
 	if err != nil {
 		http.Error(w, "Database error", http.StatusInternalServerError)
 		app.report500(r, err, "failed to get restart request", "key", cs.Key, "func", "getRestartHandler")
 		return
+	}
+	holder, err := app.channelHolder(r.Context(), cs, workerID(r))
+	if err != nil {
+		http.Error(w, "Database error", http.StatusInternalServerError)
+		app.report500(r, err, "failed to get the channel's worker", "key", cs.Key, "func", "getRestartHandler")
+		return
+	}
+	if holder != workerID(r) {
+		requestedAt = 0
 	}
 	writeJSON(w, RestartStatusResponse{
 		Pending:     requestedAt > 0,
@@ -702,6 +856,17 @@ func (app *App) getRestartHandler(w http.ResponseWriter, r *http.Request, cs *Ch
 // once it has acted on the restart. Returns 204 if cleared, 404 if no restart
 // was pending.
 func (app *App) deleteRestartHandler(w http.ResponseWriter, r *http.Request, cs *ChannelState) {
+	worker := workerID(r)
+	holder, err := app.channelHolder(r.Context(), cs, worker)
+	if err != nil {
+		http.Error(w, "Database error", http.StatusInternalServerError)
+		app.report500(r, err, "failed to get the channel's worker", "key", cs.Key, "func", "deleteRestartHandler")
+		return
+	}
+	if holder != worker {
+		app.refuseWorker(w, cs, "restart", &notAssignedError{key: cs.Key, worker: worker, holder: holder})
+		return
+	}
 	rowsAffected, err := app.Store.DeleteRestartRequest(r.Context(), cs.Key)
 	if err != nil {
 		http.Error(w, "Database error", http.StatusInternalServerError)

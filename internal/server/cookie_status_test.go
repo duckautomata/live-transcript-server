@@ -24,12 +24,12 @@ func TestCookieStatus_AlertsOnceThenRecovers(t *testing.T) {
 	app, _ := setupTestApp(t, []string{"chan"})
 	ctx := context.Background()
 
-	app.recordCookieStatus(ctx, model.CookieStateOK, "", 1000)
+	app.recordCookieStatus(ctx, store.DefaultWorkerID, model.CookieStateOK, "", 1000)
 	if got := cookieStatus(t, app); got.Alerted {
 		t.Fatalf("a healthy first report must not alert, got %+v", got)
 	}
 
-	app.recordCookieStatus(ctx, model.CookieStateRotated, "rotated mid-request", 2000)
+	app.recordCookieStatus(ctx, store.DefaultWorkerID, model.CookieStateRotated, "rotated mid-request", 2000)
 	got := cookieStatus(t, app)
 	if !got.Alerted {
 		t.Fatal("going degraded must alert")
@@ -41,7 +41,7 @@ func TestCookieStatus_AlertsOnceThenRecovers(t *testing.T) {
 	// Repeated degraded heartbeats must not re-alert, and must not restart
 	// the clock: the operator gets one ping per outage.
 	for _, at := range []int64{2060, 2120, 2180} {
-		app.recordCookieStatus(ctx, model.CookieStateRotated, "rotated mid-request", at)
+		app.recordCookieStatus(ctx, store.DefaultWorkerID, model.CookieStateRotated, "rotated mid-request", at)
 	}
 	got = cookieStatus(t, app)
 	if got.Since != 2000 {
@@ -51,7 +51,7 @@ func TestCookieStatus_AlertsOnceThenRecovers(t *testing.T) {
 		t.Fatal("alerted must stay set for the duration of the outage")
 	}
 
-	app.recordCookieStatus(ctx, model.CookieStateOK, "", 3000)
+	app.recordCookieStatus(ctx, store.DefaultWorkerID, model.CookieStateOK, "", 3000)
 	got = cookieStatus(t, app)
 	if got.Alerted {
 		t.Fatal("recovery must clear the alerted flag so the next outage alerts again")
@@ -68,13 +68,13 @@ func TestCookieStatus_SurvivesServerRestartWithoutRespamming(t *testing.T) {
 	app, _ := setupTestApp(t, []string{"chan"})
 	ctx := context.Background()
 
-	app.recordCookieStatus(ctx, model.CookieStateAbsent, "no usable account cookies", 1000)
+	app.recordCookieStatus(ctx, store.DefaultWorkerID, model.CookieStateAbsent, "no usable account cookies", 1000)
 	before := cookieStatus(t, app)
 	if !before.Alerted {
 		t.Fatal("expected the first degraded report to alert")
 	}
 
-	app.recordCookieStatus(ctx, model.CookieStateAbsent, "no usable account cookies", 5000)
+	app.recordCookieStatus(ctx, store.DefaultWorkerID, model.CookieStateAbsent, "no usable account cookies", 5000)
 	after := cookieStatus(t, app)
 	if after.Since != before.Since {
 		t.Fatalf("since changed across a restart: %d -> %d", before.Since, after.Since)
@@ -91,8 +91,8 @@ func TestCookieStatus_UnreportedAndNAAreNotFailures(t *testing.T) {
 	// An older worker omits the field entirely; a worker with cookies
 	// disabled sends "na". Neither is evidence of a problem, and neither may
 	// create a row that later reads as a state change.
-	app.recordCookieStatus(ctx, "", "", 1000)
-	app.recordCookieStatus(ctx, model.CookieStateNA, "", 1000)
+	app.recordCookieStatus(ctx, store.DefaultWorkerID, "", "", 1000)
+	app.recordCookieStatus(ctx, store.DefaultWorkerID, model.CookieStateNA, "", 1000)
 
 	if got := cookieStatus(t, app); got != nil {
 		t.Fatalf("expected no cookie row, got %+v", got)
@@ -105,7 +105,7 @@ func TestCookieStatus_UnknownStateIsTreatedAsHealthy(t *testing.T) {
 	app, _ := setupTestApp(t, []string{"chan"})
 	ctx := context.Background()
 
-	app.recordCookieStatus(ctx, "some-future-state", "", 1000)
+	app.recordCookieStatus(ctx, store.DefaultWorkerID, "some-future-state", "", 1000)
 	got := cookieStatus(t, app)
 	if got == nil {
 		t.Fatal("the state should still be recorded")

@@ -23,10 +23,16 @@
 !go.sum
 !go.mod
 !*.html
+# Embedded in the server, so the build fails without them
+!internal/server/admin_ui_shared.css
+!internal/server/admin_ui_shared.js
 
 !README.md
 !CHANGELOG.md
 !LICENSE
+
+# Don't include grafana dashboards. Usually added in local code for matching syntax
+dashboard/*
 
 # Fuzz corpus files have no extension, so allowlist them explicitly
 !internal/media/testdata/fuzz/**

@@ -100,10 +100,9 @@ func (s *Store) DeleteRestartRequest(ctx context.Context, channelKey string) (in
 	return res.RowsAffected()
 }
 
-// DefaultWorkerID is the worker_cookie_status key used while a single worker
-// serves every channel. The column exists so a second worker has somewhere to
-// go without a migration.
-const DefaultWorkerID = "default"
+// DefaultWorkerID is the worker_cookie_status key of a worker that does not
+// name itself.
+const DefaultWorkerID = model.DefaultWorkerID
 
 // GetCookieStatus returns the stored cookie health, or nil if the worker has
 // never reported any.

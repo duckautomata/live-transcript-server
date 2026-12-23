@@ -6,6 +6,7 @@ package config
 import (
 	"fmt"
 	"os"
+	"regexp"
 
 	"gopkg.in/yaml.v3"
 )
@@ -35,6 +36,10 @@ type ChannelConfig struct {
 	// config time and validated at boot rather than at runtime, where a
 	// failure would be silent and permanent.
 	YouTubeChannelId string `yaml:"youtubeChannelId"`
+	// PreferredWorker is the name of the worker that runs this channel
+	// whenever it can; the others that list the channel are its backups. The
+	// admin page can override it without a restart. Empty means no preference.
+	PreferredWorker string `yaml:"preferredWorker"`
 }
 
 type R2Config struct {
@@ -189,6 +194,20 @@ type LiveDetectConfig struct {
 	YouTube           LiveDetectYouTubeConfig `yaml:"youtube"`
 }
 
+// DefaultStartTimeoutSeconds is workers.startTimeoutSeconds when unset.
+const DefaultStartTimeoutSeconds = 180
+
+// WorkersConfig governs how channels are shared between workers.
+type WorkersConfig struct {
+	// StartTimeoutSeconds is how long a worker has to produce its first line
+	// of a live stream before a backup is given the stream instead. Only the
+	// start is timed: the worker that produces a stream's first line keeps
+	// the stream. A healthy start takes about a minute, more behind a Twitch
+	// pre-roll ad. 0 or unset uses the default of 180; values below 30 are
+	// refused.
+	StartTimeoutSeconds int `yaml:"startTimeoutSeconds"`
+}
+
 type DatabaseConfig struct {
 	JournalMode   string `yaml:"journal_mode"`
 	BusyTimeoutMS int    `yaml:"busy_timeout_ms"`
@@ -242,8 +261,17 @@ type Config struct {
 	Storage    StorageConfig    `yaml:"storage"`
 	Clips      ClipsConfig      `yaml:"clips"`
 	Channels   []ChannelConfig  `yaml:"channels"`
+	Workers    WorkersConfig    `yaml:"workers"`
 	LiveDetect LiveDetectConfig `yaml:"liveDetect"`
 	Discord    DiscordConfig    `yaml:"discord"`
+}
+
+var workerNamePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+
+// ValidWorkerName reports whether name can be a worker's name. It ends up in
+// headers, URLs and metric labels.
+func ValidWorkerName(name string) bool {
+	return workerNamePattern.MatchString(name)
 }
 
 // Load reads and validates the configuration at path.
@@ -283,7 +311,13 @@ func (c Config) Validate() error {
 		if reservedChannelNames[ch.Name] {
 			return fmt.Errorf("channel name %q is reserved for the server's own routes", ch.Name)
 		}
+		if ch.PreferredWorker != "" && !ValidWorkerName(ch.PreferredWorker) {
+			return fmt.Errorf("channel %q: preferredWorker %q: use only letters, digits, - and _ (at most 64)", ch.Name, ch.PreferredWorker)
+		}
 		seen[ch.Name] = true
+	}
+	if t := c.Workers.StartTimeoutSeconds; t != 0 && t < 30 {
+		return fmt.Errorf("workers.startTimeoutSeconds must be at least 30, got %d", t)
 	}
 	return nil
 }
