@@ -44,7 +44,9 @@ type ChannelWorkersView struct {
 	PreferredByAdmin bool   `json:"preferredByAdmin"`
 	ConfigPreferred  string `json:"configPreferred"`
 	// Phase is "idle", "starting" (live, no line yet), "captured" (live, and
-	// Current's until it ends) or "failed" (live, and no worker could start it).
+	// Current's until it ends), "held" (Current stopped capturing, but live
+	// detection has not seen its stream end) or "failed" (live, and no worker
+	// could start it).
 	Phase string `json:"phase"`
 	// While starting or failed: the stream, when Current's time for its first
 	// line runs out, and the workers that could not start it.

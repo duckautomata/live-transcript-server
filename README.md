@@ -137,6 +137,7 @@ backups, apart from a stream it is capturing.
 | A stream is live, no line yet | One worker at a time. It has `workers.startTimeoutSeconds` (180 by default) to produce the first line. Its turn ends early if it goes offline, reports a problem, is paused, says it cannot start the stream, or takes the stream off the queue. |
 | No worker can start it | Nobody. The stream is marked as offline: see below. |
 | The stream has a line | The worker that sent it, until the stream ends, even if that worker goes offline. Another would have to start the transcript over, so nothing moves it: not a pause, not a new preferred worker. |
+| That worker stopped, but live detection still sees the stream as live | Still that worker, in case only its connection dropped. That is over when detection sees the stream end or another stream go live, and at the latest a day after the stream was detected. |
 
 So a stream only ever changes worker while its transcript is empty.
 

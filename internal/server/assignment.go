@@ -72,6 +72,7 @@ const (
 	phaseIdle     assignPhase = "idle"     // nothing to start
 	phaseStarting assignPhase = "starting" // live, and no line yet
 	phaseCaptured assignPhase = "captured" // live, and a worker's own
+	phaseHeld     assignPhase = "held"     // nothing captured, but a worker's last stream may come back
 	phaseFailed   assignPhase = "failed"   // live, and no worker could start it
 )
 
@@ -256,42 +257,43 @@ func (in *assignInput) startable() (keys []string) {
 }
 
 // capturedBy returns the worker whose stream is live, or "" when the channel
-// is free. waiting is whether another live stream is waiting to be started.
-func (in *assignInput) capturedBy(prev string, waiting bool) string {
+// is free. The phase is phaseHeld when that worker has stopped capturing it.
+// waiting is whether another live stream is waiting to be started.
+func (in *assignInput) capturedBy(prev string, waiting bool) (string, assignPhase) {
 	if in.current != nil && in.current.IsLive {
 		owner := in.capture.WorkerID
 		if owner == "" && in.capture.HasLines && !in.currentOver && in.online(in.worker(prev)) {
 			// Captured by a worker without a name, so it is whoever has had
 			// the channel all along.
-			return prev
+			return prev, phaseCaptured
 		}
 		if owner != "" {
 			w := in.worker(owner)
 			if in.online(w) {
-				return owner
+				return owner, phaseCaptured
 			}
 			// Its worker is down. The stream is still its own to come back
 			// to, unless it is over or there is something else to capture.
 			if w == nil || in.currentOver || waiting {
-				return ""
+				return "", phaseIdle
 			}
 			detectedLive := slices.ContainsFunc(in.live, func(b liveBroadcast) bool { return b.id == in.current.StreamID })
 			if detectedLive || in.now-w.LastSeen < lockReleaseSeconds {
-				return owner
+				return owner, phaseCaptured
 			}
-			return ""
+			return "", phaseIdle
 		}
 	}
-	// The worker has deactivated its stream but the broadcast is still going:
-	// a dropped connection it will pick up again.
+	// The worker has deactivated its stream but live detection has not seen the
+	// broadcast end: it may be a dropped connection that it will pick up again.
 	if !waiting {
 		for _, b := range in.live {
 			if b.capture.WorkerID != "" && in.worker(b.capture.WorkerID) != nil {
-				return b.capture.WorkerID
+				return b.capture.WorkerID, phaseHeld
 			}
 		}
 	}
-	return ""
+	return "", phaseIdle
 }
 
 // decideAssignment works out which worker should have the channel. The event is
@@ -311,12 +313,12 @@ func decideAssignment(in assignInput, prev model.Assignment, action adminAction)
 	}
 
 	keys := in.startable()
-	if owner := in.capturedBy(prev.WorkerID, len(keys) > 0); owner != "" {
+	if owner, phase := in.capturedBy(prev.WorkerID, len(keys) > 0); owner != "" {
 		clearAttempt(&next)
-		if next.WorkerID != owner {
-			assign(owner, assignCaptured)
-		}
-		return next, phaseCaptured, nil
+		// Also when it had the channel already: why it was given it (the
+		// preferred worker was offline, say) may no longer be true.
+		assign(owner, assignCaptured)
+		return next, phase, nil
 	}
 
 	in.recovered(&next)

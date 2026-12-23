@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"testing"
 
 	"live-transcript-server/internal/model"
@@ -335,6 +336,7 @@ func TestDecide_CapturedNeverMoves(t *testing.T) {
 		name   string
 		in     assignInput
 		action adminAction
+		phase  assignPhase // phaseCaptured if empty
 	}{
 		{name: "preferred is up", in: captured(up("regular-1"), up("cloud-1"))},
 		{name: "paused", in: captured(up("regular-1"), with(up("cloud-1"), func(w *model.Worker) { w.Paused = true }))},
@@ -342,12 +344,13 @@ func TestDecide_CapturedNeverMoves(t *testing.T) {
 		{name: "offline", in: captured(up("regular-1"), down("cloud-1"))},
 		{name: "offline and still live", in: detected},
 		{name: "offline for hours and still live", in: longGone},
-		{name: "deactivated but still live", in: dropped},
+		{name: "deactivated but still live", in: dropped, phase: phaseHeld},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, phase, event := decideAssignment(tc.in, model.Assignment{WorkerID: "cloud-1"}, tc.action)
-			if got.WorkerID != "cloud-1" || phase != phaseCaptured || event != nil {
-				t.Errorf("got %s %s %v, want cloud-1 captured", got.WorkerID, phase, event)
+			want := cmp.Or(tc.phase, phaseCaptured)
+			if got.WorkerID != "cloud-1" || got.Reason != assignCaptured || phase != want || event != nil {
+				t.Errorf("got %s (%s) %s %v, want cloud-1 %s", got.WorkerID, got.Reason, phase, event, want)
 			}
 		})
 	}

@@ -175,7 +175,7 @@
       const standIn = c.current && c.preferred && c.preferred !== c.current;
       const on = !c.workers.length ? '<div class="meta warn">No worker has this channel in its config</div>'
         : c.phase === 'failed' ? '<div class="meta bad">A stream is live, but no worker could start it</div>'
-        : `<div class="meta">On ${esc(workerName(c.current))}${standIn && why[c.reason] ? `, because ${esc(workerName(c.preferred))} ${why[c.reason]}` : ''}${{ starting: ' · starting a stream', captured: ' · capturing a stream' }[c.phase] || ''}</div>`;
+        : `<div class="meta">On ${esc(workerName(c.current))}${standIn && why[c.reason] ? `, because ${esc(workerName(c.preferred))} ${why[c.reason]}` : ''}${{ starting: ' · starting a stream', captured: ' · capturing a stream', held: standIn ? ` · goes to ${esc(workerName(c.preferred))} once its last stream has ended` : '' }[c.phase] || ''}</div>`;
       const options = [`<option value="" ${c.preferredByAdmin ? '' : 'selected'}>As configured (${esc(c.configPreferred ? workerName(c.configPreferred) : 'none')})</option>`]
         .concat(c.workers.map((w) => `<option value="${esc(w.id)}" ${c.preferredByAdmin && c.preferred === w.id ? 'selected' : ''}>${esc(workerName(w.id))}</option>`));
       if (c.preferredByAdmin && !c.workers.some((w) => w.id === c.preferred)) options.push(`<option value="${esc(c.preferred)}" selected disabled>${esc(c.preferred)} (gone)</option>`);
@@ -198,6 +198,7 @@
         const v = await api('PUT', `/channels/${encodeURIComponent(channel)}/worker`, { preferred: select.value });
         const later = v.preferred && v.preferred !== v.current;
         toast(later && v.phase === 'captured' ? `${channel} moves to ${workerName(v.preferred)} after this stream`
+          : later && v.phase === 'held' ? `${channel} moves to ${workerName(v.preferred)} once its last stream has ended`
           : later ? `${workerName(v.preferred)} is preferred for ${channel}, but can't take it right now`
           : `${channel} is on ${workerName(v.current)}`);
       } finally { await refresh(); }

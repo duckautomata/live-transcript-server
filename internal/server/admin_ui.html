@@ -213,7 +213,7 @@
           <dt>When no worker can start it</dt>
           <dd>The stream is marked as offline and an alert is sent to Discord. It starts once a worker recovers or comes online, or when you use <strong>Restart worker</strong>. If the only thing wrong is a worker's transcription service, that worker gets one more turn first.</dd>
           <dt>After the first line</dt>
-          <dd>The stream stays with that worker until it ends, even if the worker goes offline. Another worker would have to start the transcript from the beginning.</dd>
+          <dd>The stream stays with that worker until it ends, even if the worker goes offline. Another worker would have to start the transcript from the beginning. If the worker stops while live detection still sees the stream as live, the channel stays with it until detection sees the end, or a new stream is detected.</dd>
           <dt>Make preferred</dt>
           <dd>Use it before you take a worker down. It applies at once if nothing is being captured, otherwise from the next stream. It overrides <code>preferredWorker</code> in the server config until you change it back.</dd>
         </dl>
@@ -342,6 +342,19 @@
     return { id, row, url, title: (row && row.streamTitle) || (found && found.title) || shortURL(url) || id, others: live.filter((s) => s.streamId !== id) };
   }
 
+  // The channel is kept for a worker that stopped capturing a stream which live
+  // detection has not seen end. Says so, and who gets what in the meantime.
+  function heldText(v) {
+    const held = (info.detections || []).filter((d) => !d.endedAt && (info.streamWorkers || {})[d.broadcastId] === v.current).pop();
+    const what = held ? link(held.url, held.title || shortURL(held.url) || held.broadcastId) : 'its last stream';
+    const standIn = v.preferred && v.preferred !== v.current;
+    return [
+      `<p>${named(v.current)} stopped capturing ${what}, but live detection still sees that stream as live.${standIn ? ` The channel stays with ${named(v.current)} in case only the connection dropped.` : ''}</p>`,
+      standIn ? `<p>${named(v.preferred)} gets the channel once that stream has ended, or as soon as a new one is detected. Until then, a stream you add to the queue goes to ${named(v.current)}.</p>`
+        : `<p>The next stream goes to ${named(v.current)} too.</p>`,
+    ];
+  }
+
   function renderNow() {
     const v = info.workers;
     const s = currentStream();
@@ -376,6 +389,9 @@
       text.push("<p>No worker has reported this channel yet, so nothing can be captured. Add the channel to a worker's config.</p>");
     } else if (!v.workers.some((w) => w.online)) {
       text.push('<p class="bad">Every worker for this channel is offline. A stream that goes live now is not captured until one is back.</p>');
+    } else if (v.phase === 'held') {
+      title = 'No stream is being captured';
+      text.push(...heldText(v));
     } else {
       text.push(`<p>The next stream goes to ${named(v.current)}${standInReason(v)}.</p>`);
     }
@@ -506,6 +522,7 @@
     toast(!v.preferred ? 'No worker is preferred now'
       : v.preferred === v.current ? `${name} has the channel`
       : v.phase === 'captured' ? `${name} gets the channel after this stream`
+      : v.phase === 'held' ? `${name} gets the channel once the last stream has ended`
       : `${name} is preferred, but can't take the channel right now`);
     await refresh();
   });

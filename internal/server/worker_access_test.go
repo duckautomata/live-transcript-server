@@ -171,6 +171,75 @@ func TestFailover_WorkerActivatesButProducesNoLine(t *testing.T) {
 	}
 }
 
+// cloud-1 gets the channel because regular-1 has not reported it yet, and
+// captures a stream. Once it stops, live detection may not have seen the end
+// yet. The channel is kept for it until then, and the view says so rather than
+// repeat why cloud-1 was given the channel in the first place.
+func TestChannelIsHeldUntilTheStreamHasEnded(t *testing.T) {
+	ctx := context.Background()
+	captured := func(t *testing.T) *fleet {
+		f := newFleet(t)
+		if err := f.app.Store.DeleteWorker(ctx, "regular-1"); err != nil {
+			t.Fatal(err)
+		}
+		if v := f.view(); v.Current != "cloud-1" || v.Reason != assignMissing {
+			t.Fatalf("view = %+v, want cloud-1 standing in", v)
+		}
+		f.goLive()
+		f.want(f.activate("cloud-1"), 200, "activate")
+		f.want(f.line("cloud-1", 0), 200, "line")
+		f.tick(60)
+		if v := f.view(); v.Phase != "captured" || v.Reason != assignCaptured {
+			t.Fatalf("view = %+v, want it captured, whatever the reason was before", v)
+		}
+		f.want(f.do("cloud-1", "POST", "/doki/deactivate?id=vid1", nil), 200, "deactivate")
+		f.want(f.do("cloud-1", "DELETE", "/doki/incoming?url="+fleetURL, nil), 204, "off the queue")
+		f.tick(60)
+		if v := f.view(); v.Phase != "held" || v.Current != "cloud-1" || v.Reason != assignCaptured {
+			t.Fatalf("view = %+v, want it held for cloud-1", v)
+		}
+		return f
+	}
+
+	t.Run("the stream comes back", func(t *testing.T) {
+		f := captured(t)
+		f.want(f.activate("cloud-1"), 200, "activate again")
+		if v := f.view(); v.Phase != "captured" || v.Current != "cloud-1" {
+			t.Errorf("view = %+v, want cloud-1 to go on", v)
+		}
+	})
+	t.Run("detection sees the end", func(t *testing.T) {
+		f := captured(t)
+		if _, err := f.app.Store.MarkDetectionEnded(ctx, "youtube", "vid1", f.now); err != nil {
+			t.Fatal(err)
+		}
+		if v := f.view(); v.Phase != "idle" || v.Current != "regular-1" || v.Reason != assignPreferred {
+			t.Errorf("view = %+v, want it back on regular-1", v)
+		}
+	})
+	t.Run("another stream is detected", func(t *testing.T) {
+		f := captured(t)
+		url := "https://www.youtube.com/watch?v=vid2"
+		if err := f.app.Store.UpsertIncomingStream(ctx, "doki", url, f.now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.app.Store.ClaimDetection(ctx, model.DetectedBroadcast{
+			Platform: "youtube", BroadcastID: "vid2", ChannelKey: "doki", URL: url, DetectedAt: f.now, Mechanism: "test"}); err != nil {
+			t.Fatal(err)
+		}
+		if v := f.view(); v.Phase != "starting" || v.Current != "regular-1" {
+			t.Errorf("view = %+v, want regular-1 to start it", v)
+		}
+	})
+	t.Run("a stream is queued by hand", func(t *testing.T) {
+		f := captured(t)
+		f.want(adminReq(t, f.mux, "POST", "/doki/admin/incoming", "admin-doki", map[string]any{"url": "https://www.youtube.com/watch?v=vid3"}), 204, "queue")
+		if urls, assigned := f.incoming("cloud-1"); !assigned || len(urls) != 1 {
+			t.Errorf("cloud-1 sees %v assigned=%v, want the queued stream", urls, assigned)
+		}
+	})
+}
+
 // The cloud worker's cookies have expired: it cannot see the stream, decides it
 // is offline and removes it from the queue. The backup must still get it.
 func TestFailover_WorkerRemovesTheStreamFromTheQueue(t *testing.T) {
