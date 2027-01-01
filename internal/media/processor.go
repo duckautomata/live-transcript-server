@@ -28,9 +28,20 @@ type Processor interface {
 	// outputPath without re-encoding.
 	Trim(ctx context.Context, inputPath, outputPath string, start, end float64) error
 
-	// ExtractFrame writes a single frame of inputPath into outputPath,
-	// scaled to the given height with aspect ratio preserved.
-	ExtractFrame(ctx context.Context, inputPath, outputPath string, height int) error
+	// ExtractFrames writes the first video frame of inputPath to every output
+	// as WebP, decoding the input once.
+	ExtractFrames(ctx context.Context, inputPath string, outputs []FrameOutput) error
+}
+
+// FrameOutput is one image written by ExtractFrames.
+type FrameOutput struct {
+	Path string
+
+	// MaxSide caps the longer side in pixels, with the aspect ratio preserved.
+	// Capping the longer side rather than the height gives a vertical video a
+	// thumbnail as large as a widescreen one. 0 keeps the video's own size, and
+	// a frame is never enlarged.
+	MaxSide int
 }
 
 // FFmpeg implements Processor by shelling out to the ffmpeg binary on PATH.
@@ -68,17 +79,40 @@ func (FFmpeg) Convert(ctx context.Context, inputPath, outputPath string) error {
 	return runFFmpeg(ctx, "conversion", "-i", inputPath, "-vn", "-movflags", "+faststart", "-y", outputPath)
 }
 
-func (FFmpeg) ExtractFrame(ctx context.Context, inputPath, outputPath string, height int) error {
-	// -vf "scale=-1:height" maintains aspect ratio while setting height
-	scaleFilter := fmt.Sprintf("scale=-1:%d", height)
+func (FFmpeg) ExtractFrames(ctx context.Context, inputPath string, outputs []FrameOutput) error {
+	return runFFmpeg(ctx, "frame extraction", frameArgs(inputPath, outputs)...)
+}
 
-	return runFFmpeg(ctx, "frame extraction",
-		"-i", inputPath,
-		"-vframes", "1",
-		"-vf", scaleFilter,
-		"-q:v", "5", // Standard quality for jpeg
-		"-y",
-		outputPath)
+// frameArgs builds the ffmpeg arguments for ExtractFrames: the frame is split
+// into one scaled copy per output.
+func frameArgs(inputPath string, outputs []FrameOutput) []string {
+	var graph strings.Builder
+	fmt.Fprintf(&graph, "[0:v]split=%d", len(outputs))
+	for i := range outputs {
+		fmt.Fprintf(&graph, "[in%d]", i)
+	}
+	for i, out := range outputs {
+		size := ""
+		if out.MaxSide > 0 {
+			size = fmt.Sprintf("w='min(%[1]d,iw)':h='min(%[1]d,ih)':force_original_aspect_ratio=decrease:flags=lanczos:", out.MaxSide)
+		}
+		// WebP is always read as BT.601, while HD video is BT.709. ffmpeg does
+		// not convert between them by itself, which visibly shifts the colors.
+		fmt.Fprintf(&graph, ";[in%d]scale=%sout_color_matrix=bt601:out_range=tv[out%d]", i, size, i)
+	}
+
+	args := []string{"-hide_banner", "-loglevel", "error", "-i", inputPath, "-filter_complex", graph.String()}
+	for i, out := range outputs {
+		args = append(args,
+			"-map", fmt.Sprintf("[out%d]", i),
+			"-frames:v", "1",
+			"-c:v", "libwebp", // the default for .webp is the animation encoder
+			"-pix_fmt", "yuv420p",
+			"-quality", "75",
+			"-y",
+			out.Path)
+	}
+	return args
 }
 
 func (FFmpeg) Trim(ctx context.Context, inputPath, outputPath string, start, end float64) error {

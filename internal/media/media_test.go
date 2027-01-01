@@ -214,10 +214,10 @@ func TestFFmpegStopsWithContext(t *testing.T) {
 	out := filepath.Join(dir, "out.m4a")
 	var p Processor = FFmpeg{}
 	calls := map[string]error{
-		"Convert":      p.Convert(ctx, in, out),
-		"Remux":        p.Remux(ctx, in, out),
-		"Trim":         p.Trim(ctx, in, out, 0, 1),
-		"ExtractFrame": p.ExtractFrame(ctx, in, out, 480),
+		"Convert":       p.Convert(ctx, in, out),
+		"Remux":         p.Remux(ctx, in, out),
+		"Trim":          p.Trim(ctx, in, out, 0, 1),
+		"ExtractFrames": p.ExtractFrames(ctx, in, []FrameOutput{{Path: out}}),
 	}
 	for name, err := range calls {
 		if !errors.Is(err, context.Canceled) {

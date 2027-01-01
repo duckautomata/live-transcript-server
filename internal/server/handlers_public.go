@@ -27,10 +27,17 @@ import (
 // mediaContentTypes maps the media file extensions the server serves to their
 // content types. Shared by the stream and download handlers.
 var mediaContentTypes = map[string]string{
-	".m4a": "audio/mp4",
-	".mp4": "video/mp4",
-	".mp3": "audio/mpeg",
-	".jpg": "image/jpeg",
+	".m4a":  "audio/mp4",
+	".mp4":  "video/mp4",
+	".mp3":  "audio/mpeg",
+	".webp": "image/webp",
+	".jpg":  "image/jpeg",
+}
+
+// isFrameExt reports whether ext belongs to a video frame. Frames are .webp;
+// streams from before frames came in three sizes have one .jpg per line.
+func isFrameExt(ext string) bool {
+	return ext == ".webp" || ext == ".jpg"
 }
 
 // getStatusHandler is the public server + workers status endpoint.
@@ -86,7 +93,7 @@ func (app *App) streamHandler(w http.ResponseWriter, r *http.Request, cs *Channe
 	ext := filepath.Ext(filename)
 	idStr := strings.TrimSuffix(filename, ext)
 	contentType, ok := mediaContentTypes[ext]
-	if !ok || ext == ".jpg" { // frames are served by getFrameHandler
+	if !ok || isFrameExt(ext) { // frames are served by getFrameHandler
 		http.Error(w, "Invalid extension", http.StatusBadRequest)
 		return
 	}
@@ -125,8 +132,8 @@ func (app *App) streamHandler(w http.ResponseWriter, r *http.Request, cs *Channe
 	http.ServeFile(w, r, filePath)
 }
 
-// getFrameHandler serves the preview frame for a line. Only available with
-// local storage.
+// getFrameHandler serves the preview frame for a line, in the size the filename
+// asks for (see storage.FrameKey). Only available with local storage.
 func (app *App) getFrameHandler(w http.ResponseWriter, r *http.Request, cs *ChannelState) {
 	if !app.Storage.IsLocal() {
 		http.Error(w, "Endpoint disabled for remote storage", http.StatusBadRequest)
@@ -138,7 +145,7 @@ func (app *App) getFrameHandler(w http.ResponseWriter, r *http.Request, cs *Chan
 	requestedStreamID := r.PathValue("streamID")
 	ext := filepath.Ext(filename)
 
-	if ext != ".jpg" {
+	if !isFrameExt(ext) {
 		http.Error(w, "Invalid extension", http.StatusBadRequest)
 		slog.Warn("invalid extension", "key", cs.Key, "func", "getFrameHandler", "ext", ext)
 		return
@@ -170,7 +177,7 @@ func (app *App) getFrameHandler(w http.ResponseWriter, r *http.Request, cs *Chan
 	}
 
 	w.Header().Set("Cache-Control", "public, max-age=31536000") // Frames are immutable for an ID; the browser grabs new frames when the stream id changes.
-	w.Header().Set("Content-Type", "image/jpeg")
+	w.Header().Set("Content-Type", mediaContentTypes[ext])
 	http.ServeFile(w, r, filePath)
 }
 

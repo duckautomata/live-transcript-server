@@ -35,6 +35,8 @@ func getContentType(filename string) string {
 		return "video/mp4"
 	case ".jpg", ".jpeg":
 		return "image/jpeg"
+	case ".webp":
+		return "image/webp"
 	case ".raw":
 		return "application/octet-stream"
 
@@ -46,6 +48,17 @@ func getContentType(filename string) string {
 		}
 		return ct
 	}
+}
+
+// getCacheControl returns the Cache-Control to store with an object, or "" for
+// none. Only frames (the .webp files) get one: a viewer scrolling the frame grid
+// asks for the same ones again and again, and a frame never changes, since its
+// name is a random ID. This matches what the server sends for local storage.
+func getCacheControl(filename string) string {
+	if strings.ToLower(filepath.Ext(filename)) == ".webp" {
+		return "public, max-age=31536000"
+	}
+	return ""
 }
 
 // ensureTrailingSlash guards a listing prefix against prefix aliasing:
@@ -86,14 +99,17 @@ func (s *R2Storage) Save(ctx context.Context, key string, data io.Reader, conten
 	// We need to set the Content-Type for R2 to serve the files correctly.
 	contentType := getContentType(key)
 
-	_, err := s.Client.PutObject(ctx, &s3.PutObjectInput{
+	input := &s3.PutObjectInput{
 		Bucket:        aws.String(s.Bucket),
 		Key:           aws.String(key),
 		Body:          data,
 		ContentType:   aws.String(contentType),
 		ContentLength: aws.Int64(contentLength),
-	})
-	if err != nil {
+	}
+	if cacheControl := getCacheControl(key); cacheControl != "" {
+		input.CacheControl = aws.String(cacheControl)
+	}
+	if _, err := s.Client.PutObject(ctx, input); err != nil {
 		return "", fmt.Errorf("failed to upload to R2: %w", err)
 	}
 

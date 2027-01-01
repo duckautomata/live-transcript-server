@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"sync"
 	"time"
 
 	"live-transcript-server/internal/media"
@@ -312,8 +313,52 @@ func (app *App) uploadFile(ctx context.Context, key, path string) error {
 	return nil
 }
 
+// frameSizes are the images stored for each line of a video stream. The client's
+// frame grid shows its tiles about 184 px wide, so the thumbnail fits an ordinary
+// screen and the medium size a high-density one (a phone, mostly); the browser
+// loads whichever suits it. The full frame is for the one a viewer opens.
+var frameSizes = []struct {
+	size    storage.FrameSize
+	maxSide int
+}{
+	{storage.FrameThumb, 180},
+	{storage.FrameMedium, 320},
+	{storage.FrameFull, 0},
+}
+
+// saveFrames extracts a video chunk's frame and uploads it in every size. It is
+// best effort: a line without a frame still has its text and audio, so a failure
+// is logged and the line goes on without one.
+func (app *App) saveFrames(ctx context.Context, cs *ChannelState, streamID, fileID, rawPath string, observe func(step string, since time.Time)) {
+	extractStart := time.Now()
+	outputs := make([]media.FrameOutput, len(frameSizes))
+	for i, f := range frameSizes {
+		outputs[i] = media.FrameOutput{Path: fmt.Sprintf("%s%s.webp", rawPath, f.size), MaxSide: f.maxSide}
+		defer os.Remove(outputs[i].Path)
+	}
+	if err := app.Media.ExtractFrames(ctx, rawPath, outputs); err != nil {
+		slog.Warn("failed to extract frame", "key", cs.Key, "func", "saveFrames", "streamID", streamID, "fileID", fileID, "err", err)
+		return
+	}
+	observe("extract_frame", extractStart)
+
+	// Side by side, since the line is held back until they are all done. They
+	// count as one upload_frame step: the dashboard reads its count as frames.
+	uploadStart := time.Now()
+	var wg sync.WaitGroup
+	for i, f := range frameSizes {
+		wg.Go(func() {
+			if err := app.uploadFile(ctx, storage.FrameKey(cs.Key, streamID, fileID, f.size), outputs[i].Path); err != nil {
+				slog.Error("failed to upload frame", "key", cs.Key, "err", err)
+			}
+		})
+	}
+	wg.Wait()
+	observe("upload_frame", uploadStart)
+}
+
 // mediaHandler handles a media file upload from the worker: save to a temp
-// file, convert to m4a, upload raw + m4a (+ a frame for video streams) to
+// file, convert to m4a, upload raw + m4a (+ the frames for video streams) to
 // storage, then mark the line's media available. The DB commit happens BEFORE
 // the response is written so a 200 always means the media is actually
 // retrievable.
@@ -375,8 +420,8 @@ func (app *App) mediaHandler(w http.ResponseWriter, r *http.Request, cs *Channel
 	// this request: a worker whose request timed out retries the same line
 	// while this one may still be converting or uploading, and with a shared
 	// name the retry would truncate the file under this request and delete it
-	// when done. The .m4a and .jpg derived from it below are unique for the
-	// same reason.
+	// when done. The .m4a and .webp files derived from it below are unique for
+	// the same reason.
 	dst, err := os.CreateTemp(app.ScratchDir, fmt.Sprintf("%s_%s_%d_*.raw", cs.Key, streamID, id))
 	if err != nil {
 		http.Error(w, "Unable to create temp file", http.StatusInternalServerError)
@@ -444,18 +489,7 @@ func (app *App) mediaHandler(w http.ResponseWriter, r *http.Request, cs *Channel
 		slog.Warn("failed to get stream for frame extraction", "key", cs.Key, "streamID", streamID, "err", err)
 	}
 	if stream != nil && stream.MediaType == "video" {
-		extractFrameStart := time.Now()
-		tempJpgHost := media.ChangeExtension(tempRawHost, ".jpg")
-		defer os.Remove(tempJpgHost)
-		if err := app.Media.ExtractFrame(uploadCtx, tempRawHost, tempJpgHost, 480); err == nil {
-			observe("extract_frame", extractFrameStart)
-
-			uploadFrameStart := time.Now()
-			if err := app.uploadFile(uploadCtx, storage.FrameKey(cs.Key, streamID, fileID), tempJpgHost); err != nil {
-				slog.Error("failed to upload frame", "key", cs.Key, "err", err)
-			}
-			observe("upload_frame", uploadFrameStart)
-		}
+		app.saveFrames(uploadCtx, cs, streamID, fileID, tempRawHost, observe)
 	}
 
 	// Mark the line's media available BEFORE responding, so a 200 means the

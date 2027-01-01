@@ -187,7 +187,9 @@ func TestKeyBuilders(t *testing.T) {
 	}{
 		{"RawKey", RawKey("chan", "s1", "f1"), "chan/s1/raw/f1.raw"},
 		{"AudioKey", AudioKey("chan", "s1", "f1"), "chan/s1/audio/f1.m4a"},
-		{"FrameKey", FrameKey("chan", "s1", "f1"), "chan/s1/frame/f1.jpg"},
+		{"FrameKey full", FrameKey("chan", "s1", "f1", FrameFull), "chan/s1/frame/f1.webp"},
+		{"FrameKey medium", FrameKey("chan", "s1", "f1", FrameMedium), "chan/s1/frame/f1_m.webp"},
+		{"FrameKey thumb", FrameKey("chan", "s1", "f1", FrameThumb), "chan/s1/frame/f1_t.webp"},
 		{"ClipKey", ClipKey("chan", "s1", "clip1", ".mp4"), "chan/s1/clips/clip1.mp4"},
 		{"StreamPrefix", StreamPrefix("chan", "s1"), "chan/s1/"},
 		{"RawPrefix", RawPrefix("chan", "s1"), "chan/s1/raw/"},
@@ -203,6 +205,30 @@ func TestKeyBuilders(t *testing.T) {
 	// alive if it lives under that prefix.
 	if !strings.HasPrefix(RetentionMarkerKey("chan", "s1"), RawPrefix("chan", "s1")) {
 		t.Errorf("RetentionMarkerKey %q is not under RawPrefix %q", RetentionMarkerKey("chan", "s1"), RawPrefix("chan", "s1"))
+	}
+}
+
+// Frames are the only objects a browser may keep for good, and R2 serves them
+// with whatever headers they were uploaded with.
+func TestR2ObjectHeaders(t *testing.T) {
+	const forever = "public, max-age=31536000"
+	tests := []struct {
+		key          string
+		contentType  string
+		cacheControl string
+	}{
+		{FrameKey("chan", "s1", "f1", FrameFull), "image/webp", forever},
+		{FrameKey("chan", "s1", "f1", FrameThumb), "image/webp", forever},
+		{AudioKey("chan", "s1", "f1"), "audio/mp4", ""},
+		{RawKey("chan", "s1", "f1"), "application/octet-stream", ""},
+	}
+	for _, test := range tests {
+		if got := getContentType(test.key); got != test.contentType {
+			t.Errorf("getContentType(%q) = %q, want %q", test.key, got, test.contentType)
+		}
+		if got := getCacheControl(test.key); got != test.cacheControl {
+			t.Errorf("getCacheControl(%q) = %q, want %q", test.key, got, test.cacheControl)
+		}
 	}
 }
 

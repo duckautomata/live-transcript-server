@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"live-transcript-server/internal/config"
+	"live-transcript-server/internal/media"
 	"live-transcript-server/internal/model"
 	"live-transcript-server/internal/store"
 )
@@ -110,7 +111,7 @@ type fakeProcessor struct {
 	convert func(in, out string) error
 	remux   func(in, out string) error
 	trim    func(in, out string, start, end float64) error
-	frame   func(in, out string, height int) error
+	frames  func(in string, outputs []media.FrameOutput) error
 	ctxHook func(ctx context.Context) error
 }
 
@@ -155,14 +156,19 @@ func (f fakeProcessor) Trim(ctx context.Context, in, out string, start, end floa
 	return writePlaceholder(out)
 }
 
-func (f fakeProcessor) ExtractFrame(ctx context.Context, in, out string, height int) error {
+func (f fakeProcessor) ExtractFrames(ctx context.Context, in string, outputs []media.FrameOutput) error {
 	if err := f.checkCtx(ctx); err != nil {
 		return err
 	}
-	if f.frame != nil {
-		return f.frame(in, out, height)
+	if f.frames != nil {
+		return f.frames(in, outputs)
 	}
-	return writePlaceholder(out)
+	for _, out := range outputs {
+		if err := writePlaceholder(out.Path); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // waitFor polls cond every 10ms until it returns true or the timeout elapses,

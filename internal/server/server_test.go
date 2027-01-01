@@ -905,7 +905,9 @@ func TestServer_MediaEndpoints(t *testing.T) {
 	// Create frame folder and write dummy frame
 	frameFolder := filepath.Join(app.Channels[key].BaseMediaFolder, "s1", "frame")
 	os.MkdirAll(frameFolder, 0755)
-	os.WriteFile(filepath.Join(frameFolder, "1.jpg"), []byte("image"), 0644)
+	for _, name := range []string{"1.webp", "1_m.webp", "1_t.webp", "old.jpg"} {
+		os.WriteFile(filepath.Join(frameFolder, name), []byte("image"), 0644)
+	}
 
 	// Create dummy raw files for clip testing (ids 0-10)
 	// And insert Lines into DB with FileID
@@ -984,15 +986,36 @@ func TestServer_MediaEndpoints(t *testing.T) {
 		t.Errorf("downloadHandler with name: expected attachment; filename=\"MyCustomFile.m4a\", got %s", rr.Header().Get("Content-Disposition"))
 	}
 
-	// 4. Test getFrameHandler
-	req, _ = http.NewRequest("GET", fmt.Sprintf("/%s/frame/s1/1.jpg", key), nil)
+	// 4. Test getFrameHandler: every size, plus the .jpg of an older stream
+	for _, frame := range []struct {
+		name        string
+		code        int
+		contentType string
+	}{
+		{"1.webp", http.StatusOK, "image/webp"},
+		{"1_m.webp", http.StatusOK, "image/webp"},
+		{"1_t.webp", http.StatusOK, "image/webp"},
+		{"old.jpg", http.StatusOK, "image/jpeg"},
+		{"old_t.webp", http.StatusNotFound, ""},
+		{"1.png", http.StatusBadRequest, ""},
+	} {
+		req, _ = http.NewRequest("GET", fmt.Sprintf("/%s/frame/s1/%s", key, frame.name), nil)
+		rr = httptest.NewRecorder()
+		mux.ServeHTTP(rr, req)
+		if rr.Code != frame.code {
+			t.Errorf("getFrameHandler %s: expected %v, got %v", frame.name, frame.code, rr.Code)
+		}
+		if got := rr.Header().Get("Content-Type"); frame.contentType != "" && got != frame.contentType {
+			t.Errorf("getFrameHandler %s: expected %s, got %s", frame.name, frame.contentType, got)
+		}
+	}
+
+	// Frames are not served as streams.
+	req, _ = http.NewRequest("GET", fmt.Sprintf("/%s/stream/s1/audio/1.webp", key), nil)
 	rr = httptest.NewRecorder()
 	mux.ServeHTTP(rr, req)
-	if rr.Code != http.StatusOK {
-		t.Errorf("getFrameHandler: expected OK, got %v", rr.Code)
-	}
-	if rr.Header().Get("Content-Type") != "image/jpeg" {
-		t.Errorf("getFrameHandler: expected image/jpeg, got %s", rr.Header().Get("Content-Type"))
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("streamHandler: expected BadRequest for a frame, got %v", rr.Code)
 	}
 
 	// 5. Test clipHandler (POST)
@@ -1354,7 +1377,7 @@ func TestServer_MediaEndpoints_RemoteDisabled(t *testing.T) {
 	}
 
 	// 3. Test getFrameHandler Disabled
-	req, _ = http.NewRequest("GET", fmt.Sprintf("/%s/frame/s1/1.jpg", key), nil)
+	req, _ = http.NewRequest("GET", fmt.Sprintf("/%s/frame/s1/1.webp", key), nil)
 	rr = httptest.NewRecorder()
 	mux.ServeHTTP(rr, req)
 

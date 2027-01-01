@@ -17,9 +17,19 @@ func AudioKey(channel, stream, fileID string) string {
 	return fmt.Sprintf("%s/%s/audio/%s.m4a", channel, stream, fileID)
 }
 
-// FrameKey returns the key for an extracted video frame.
-func FrameKey(channel, stream, fileID string) string {
-	return fmt.Sprintf("%s/%s/frame/%s.jpg", channel, stream, fileID)
+// FrameSize names one of the sizes a video frame is stored in. Its value is the
+// suffix that tells the files of one frame apart.
+type FrameSize string
+
+const (
+	FrameFull   FrameSize = ""   // the video's own resolution
+	FrameMedium FrameSize = "_m" // thumbnail for high-density screens
+	FrameThumb  FrameSize = "_t" // thumbnail
+)
+
+// FrameKey returns the key for an extracted video frame in the given size.
+func FrameKey(channel, stream, fileID string, size FrameSize) string {
+	return fmt.Sprintf("%s/%s/frame/%s%s.webp", channel, stream, fileID, size)
 }
 
 // ClipKey returns the key for a clip. ext includes the leading dot

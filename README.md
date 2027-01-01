@@ -664,6 +664,17 @@ When the server receives new media data, it will
 
 When the client requests the audio for a specific line, the server will use the `.mp3` file, which is guaranteed to be a valid audio file.
 
+#### Frames
+For a video stream, the server also saves the first frame of each line's video under `{key}/{stream}/frame/`, as WebP in three sizes:
+
+| File | Size | Used for |
+| --- | --- | --- |
+| `{fileId}_t.webp` | 180 px on the longer side | the client's frame grid |
+| `{fileId}_m.webp` | 320 px on the longer side | the same grid on high-density screens, such as phones |
+| `{fileId}.webp` | the video's own resolution | the frame a viewer opens |
+
+The sizes are set in `frameSizes` (`internal/server/handlers_worker.go`). A frame that cannot be extracted or uploaded is logged, and the line goes on without it. Streams from before this have a single `{fileId}.jpg` per line, 480 px high.
+
 #### Clipping
 When the client requests a clip (either audio or video) between and including two id's, the server will
 1. merge all `.raw` files in that range into a single `.raw` file
